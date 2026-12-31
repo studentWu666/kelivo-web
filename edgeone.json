@@ -1,0 +1,10 @@
+{
+  "buildCommand": "",
+  "outputDirectory": "./public",
+  "nodeVersion": "20.18.0",
+  "cloudFunctions": {
+    "nodejs": {
+      "includeFiles": ["cloud/**", "server.mjs", "web-tools.mjs", "kelivo-merge.mjs", "public/**"]
+    }
+  }
+}

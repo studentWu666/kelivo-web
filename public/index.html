@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="description" content="Kelivo WebUI —— 一个本地运行的 LLM 聊天客户端。" />
+  <title>Kelivo</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="katex/katex.min.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <nav class="rail" id="rail" aria-label="主导航"></nav>
+    <div class="sidebar-scrim" id="sidebarScrim" data-action="close-sidebar"></div>
+    <aside class="sidebar" id="sidebar" aria-label="对话列表"></aside>
+
+    <main class="main">
+      <header class="topbar" id="topbar"></header>
+
+      <div class="chat-scroll" id="chatScroll">
+        <div class="chat-inner" id="chatInner" aria-live="polite"></div>
+      </div>
+
+      <footer class="composer-area" id="composerArea">
+        <div class="composer-wrap">
+          <div class="composer" id="composer">
+            <textarea id="composerInput" rows="1" placeholder="给 AI 发消息…" aria-label="消息"></textarea>
+            <div class="composer-row">
+              <button class="model-pill" id="modelBtn" data-action="pick-model" type="button" title="切换模型"></button>
+              <div class="composer-spacer"></div>
+              <button class="ctx-pill" id="ctxBtn" data-action="open-context" type="button" title="上下文用量" aria-label="上下文用量" hidden></button>
+              <button class="send-btn" id="sendBtn" data-action="send" type="button" aria-label="发送"></button>
+            </div>
+          </div>
+          <div class="composer-hint">Kelivo 可能会出错，请核实重要信息。</div>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="assistantRoot"></div>
+  <div id="memoryRoot"></div>
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+  <script src="icons.js"></script>
+  <script src="katex/katex.min.js"></script>
+  <script src="markdown.js"></script>
+  <script src="memory-prompts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

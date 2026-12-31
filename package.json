@@ -1,0 +1,21 @@
+{
+  "name": "kelivo-web",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Kelivo WebUI — a local, browser-based recreation of the Kelivo open-source LLM chat client.",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "deploy": "wrangler deploy",
+    "dev:cf": "wrangler dev"
+  },
+  "dependencies": {
+    "@edgeone/pages-blob": "^0.0.14"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

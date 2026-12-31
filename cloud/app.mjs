@@ -1,0 +1,261 @@
+/**
+ * Shared, runtime-agnostic entry for the cloud deployments
+ * (Cloudflare Workers / EdgeOne Makers Cloud Functions).
+ *
+ * It reuses the exact same chat proxy, web-tool loop and model fetching code
+ * as the local server (server.mjs) and only swaps the storage layer:
+ *   - local Node server : ./data/store.json on disk
+ *   - Cloudflare Worker : Workers KV binding `KELIVO_KV`
+ *   - EdgeOne Makers    : Blob storage via @edgeone/pages-blob
+ *
+ * Local-only features that need the filesystem / node:sqlite (Kelivo ZIP
+ * backup export & import, WebDAV backup) are answered with a clear 501.
+ */
+import {
+  fetchModelIds,
+  streamOpenAI,
+  streamAnthropic,
+  streamGemini,
+  chatOpenAI,
+  chatAnthropic,
+  chatGemini,
+  planIsActive,
+} from '../server.mjs';
+import { WebToolError, planWebTools, testLocalSearch } from '../web-tools.mjs';
+
+const VERSION = '1.0.0';
+
+const EMPTY_STORE = () => ({
+  settings: {},
+  providers: [],
+  conversations: [],
+  assistants: [],
+  memoryEntries: [],
+  profileFields: [],
+});
+
+const LOCAL_ONLY_MESSAGE =
+  '云端版仅保存对话数据到平台存储，暂不支持原版 Kelivo ZIP 备份与 WebDAV（它们依赖本机文件系统与 SQLite）。请在本地运行 node server.mjs 使用这些功能。';
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+function normalizeStore(raw) {
+  let j = raw;
+  if (typeof raw === 'string') {
+    try {
+      j = raw ? JSON.parse(raw) : {};
+    } catch {
+      j = {};
+    }
+  }
+  if (!j || typeof j !== 'object') j = {};
+  return {
+    settings: j.settings && typeof j.settings === 'object' ? j.settings : {},
+    providers: Array.isArray(j.providers) ? j.providers : [],
+    conversations: Array.isArray(j.conversations) ? j.conversations : [],
+    assistants: Array.isArray(j.assistants) ? j.assistants : [],
+    memoryEntries: Array.isArray(j.memoryEntries) ? j.memoryEntries : [],
+    profileFields: Array.isArray(j.profileFields) ? j.profileFields : [],
+  };
+}
+
+async function handleChat(request) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return json({ error: '无效的请求体' }, 400);
+  }
+  const { provider, model, messages } = payload || {};
+  if (!provider || typeof provider !== 'object') return json({ error: '缺少 provider 配置' }, 400);
+  if (!model) return json({ error: '缺少模型名称' }, 400);
+  if (!Array.isArray(messages) || !messages.length) return json({ error: '没有可发送的消息' }, 400);
+
+  const encoder = new TextEncoder();
+  const controller = new AbortController();
+  let ctrl = null;
+  let closed = false;
+  const stream = new ReadableStream({
+    start(c) {
+      ctrl = c;
+    },
+    cancel() {
+      closed = true;
+      controller.abort();
+    },
+  });
+  const write = (obj) => {
+    if (closed || !ctrl) return;
+    try {
+      ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+    } catch {
+      /* stream already closed */
+    }
+  };
+  try {
+    if (request.signal) request.signal.addEventListener('abort', () => controller.abort(), { once: true });
+  } catch {
+    /* ignore */
+  }
+
+  const type = provider.type || 'openai';
+  (async () => {
+    try {
+      let plan = null;
+      if (payload.webTools && typeof payload.webTools === 'object') {
+        try {
+          plan = planWebTools(provider, model, payload.webTools);
+        } catch (err) {
+          if (err instanceof WebToolError) {
+            write({ type: 'error', message: err.message });
+            write({ type: 'done' });
+            return;
+          }
+          throw err;
+        }
+      }
+      const active = planIsActive(plan);
+      if (type === 'anthropic') {
+        if (active) await chatAnthropic(payload, write, controller.signal, plan);
+        else await streamAnthropic(payload, write, controller.signal);
+      } else if (type === 'gemini') {
+        if (active) await chatGemini(payload, write, controller.signal, plan);
+        else await streamGemini(payload, write, controller.signal);
+      } else {
+        if (active) await chatOpenAI(payload, write, controller.signal, plan);
+        else await streamOpenAI(payload, write, controller.signal);
+      }
+      write({ type: 'done' });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        write({ type: 'done', aborted: true });
+      } else {
+        console.error('[chat]', err && err.message ? err.message : err);
+        write({ type: 'error', message: String((err && err.message) || err) });
+      }
+    } finally {
+      if (!closed) {
+        closed = true;
+        try {
+          ctrl.close();
+        } catch {
+          /* already closed */
+        }
+      }
+    }
+  })();
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+    },
+  });
+}
+
+/**
+ * @param {Request} request
+ * @param {{ get: () => Promise<string|object|null>, set: (text: string) => Promise<void> }} storage
+ * @param {Record<string, unknown>} [env]
+ * @returns {Promise<Response>}
+ */
+export async function handleCloudRequest(request, storage, env) {
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return json({ error: 'Bad URL' }, 400);
+  }
+  const method = String(request.method || 'GET').toUpperCase();
+  const pathname = url.pathname;
+
+  try {
+    if (pathname === '/api/health') {
+      return json({
+        ok: true,
+        name: 'kelivo-web',
+        version: VERSION,
+        cloud: true,
+        capabilities: { backup: false, webdav: false, store: 'remote' },
+      });
+    }
+
+    if (pathname === '/api/store') {
+      if (method === 'GET') {
+        let raw = null;
+        try {
+          raw = await storage.get();
+        } catch (err) {
+          return json({ error: String((err && err.message) || err) }, 500);
+        }
+        return json(normalizeStore(raw));
+      }
+      if (method === 'PUT' || method === 'POST') {
+        let next;
+        try {
+          next = await request.json();
+        } catch {
+          return json({ error: 'Invalid JSON body' }, 400);
+        }
+        if (!next || typeof next !== 'object') return json({ error: 'Invalid store' }, 400);
+        const data = normalizeStore(next);
+        try {
+          await storage.set(JSON.stringify(data));
+        } catch (err) {
+          return json({ error: String((err && err.message) || err) }, 500);
+        }
+        return json({ ok: true });
+      }
+      return json({ error: 'Method not allowed' }, 405);
+    }
+
+    if (pathname === '/api/models' && method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      if (!body || !body.provider || typeof body.provider !== 'object') return json({ error: '缺少 provider 配置' }, 400);
+      try {
+        const models = await fetchModelIds(body.provider);
+        return json({ models });
+      } catch (err) {
+        return json({ error: String((err && err.message) || err) }, 502);
+      }
+    }
+
+    if (pathname === '/api/websearch/test' && method === 'POST') {
+      try {
+        let body = {};
+        try {
+          body = await request.json();
+        } catch {
+          body = {};
+        }
+        const out = await testLocalSearch(body && body.webTools ? body.webTools : body, body && body.query);
+        return json({ ok: true, ...out });
+      } catch (err) {
+        return json({ ok: false, error: String((err && err.message) || err) });
+      }
+    }
+
+    if (pathname === '/api/chat' && method === 'POST') return await handleChat(request);
+
+    if (pathname.startsWith('/api/backup/') || pathname.startsWith('/api/webdav/')) {
+      return json({ ok: false, error: LOCAL_ONLY_MESSAGE }, 501);
+    }
+
+    return json({ error: 'Not found' }, 404);
+  } catch (err) {
+    console.error('[cloud-api]', err && err.message ? err.message : err);
+    return json({ error: String((err && err.message) || err) }, 500);
+  }
+}

@@ -1,0 +1,201 @@
+# Kelivo WebUI
+
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2FstudentWu666%2Fkelivo-web)
+[![Deploy to EdgeOne Makers](https://img.shields.io/badge/Deploy%20to-EdgeOne%20Makers-0052d9?logo=tencentcloud&logoColor=white)](https://edgeone.ai/makers/new?repository-url=https%3A%2F%2Fgithub.com%2FstudentWu666%2Fkelivo-web&project-name=kelivo-web)
+
+一个在浏览器里本地运行的 [Kelivo](https://github.com/Chevey339/kelivo) 网页复刻版——沿用同一套视觉语言（Material 3、默认靛蓝 `#4D5C92` 配色、三环 Logo、「深度思考」卡片、大圆角输入框），用零依赖的 Node.js + 原生前端实现，而且**真的能用**：填上你自己的 API Key 就能流式聊天。
+
+> 独立项目，并非 Kelivo 官方界面。设计与产品灵感来自 [Chevey339/kelivo](https://github.com/Chevey339/kelivo)（AGPL-3.0）。
+
+## 一键部署到云端
+
+不想在本地开终端？点上面的按钮可以把这套 WebUI 直接部署到 Cloudflare Workers 或 EdgeOne Makers（两者都有免费额度），部署完用平台给的地址打开，填上自己的模型提供商即可使用：
+
+| 平台 | 部署方式 | 数据存哪里 | 配置文件 |
+| --- | --- | --- | --- |
+| **Cloudflare Workers** | 点「Deploy to Cloudflare Workers」→ 授权 GitHub → 自动创建 Worker、静态资源与 KV | Workers KV（绑定 `KELIVO_KV`，键 `store`） | `wrangler.jsonc`、`cloud/cloudflare.mjs` |
+| **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间，键 `store.json`） | `edgeone.json`、`cloud-functions/api/[[default]].js` |
+
+- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store` 与本地版行为一致（包括三种协议的流式聊天与 Web Search / Web Fetch 工具循环）
+- 云端版把数据存在平台存储里，换设备打开同一个地址即可继续使用；**设置页的「数据备份」会改为云端说明**——原版 Kelivo ZIP 备份的导入 / 导出与 WebDAV 备份依赖本机文件系统与 SQLite，只在本地 `node server.mjs` 运行时可用
+- Cloudflare KV 在 `wrangler.jsonc` 里只写了绑定名，首次部署时 Wrangler 会自动创建命名空间（Beta 自动预置）；也可以自己在控制台创建后把 `id` 填进去
+- EdgeOne Makers 的云函数请求体上限 6 MB、单次执行 120 秒：对话历史特别大或单次回复很久时可能触到限制
+- ⚠️ 云端版是给个人自用的：没有登录与多用户隔离，**所有能打开这个地址的人都共用同一份数据**（包括你填的 API 密钥，平台存储里是明文）。请勿把公开地址发给不信任的人，或在里面保存敏感信息
+
+也可以在本地验证云端适配：
+
+```bash
+npm install            # 只为 wrangler 与 @edgeone/pages-blob
+npm run dev:cf         # 用 wrangler dev 本地跑 Worker（KV 使用本地模拟）
+```
+
+## 快速开始
+
+需要 Node.js 18+，本地运行无需 `npm install`。
+
+```bash
+cd kelivo-web
+node server.mjs          # 或：npm start
+# → http://localhost:4173
+```
+
+打开后点左下角**齿轮图标 → 提供商 → 添加提供商**，可以选预设（DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter、SiliconFlow、Moonshot、智谱 GLM、通义千问、Ollama、xAI、Groq），也可以自己填：
+
+1. 填 **API 地址（Base URL）**，如 `https://api.deepseek.com/v1`
+2. 粘贴 **API 密钥**（本地服务如 Ollama 可留空）
+3. 点 **获取模型** 从提供商直接拉取模型列表（或手动填写模型 ID）
+4. 点 **保存提供商** → 在输入框左下角选模型 → 开聊
+
+## 功能
+
+**对话**
+- 流式回复（SSE），同时支持 OpenAI 兼容、Anthropic、Google Gemini 三种 API；全部由本地服务代理，没有 CORS 问题
+- 「深度思考」可折叠卡片，展示 `reasoning_content` / Claude thinking / Gemini thoughts
+- Markdown 渲染（GFM 常用语法全覆盖）：标题（含 Setext）、列表 / 任务列表、嵌套引用、GitHub Alerts、表格对齐、链接 / 引用式链接 / 自动链接、图片（加载失败有占位提示）、分隔线、`~~删除线~~`、`==高亮==`、转义字符与实体、安全内联 HTML（`<kbd>` `<sup>` `<sub>` `<mark>` `<br>`）、`<details>` 折叠块、行内代码与带语法高亮的代码块（支持嵌套围栏）
+- 数学公式：行内 `$…$` 与块级 `$$…$$` / `\[…\]` 用本地内置的 KaTeX（`public/katex`，MIT 协议，无需联网）渲染
+- 消息操作：复制、编辑并重新发送、重新生成、删除、朗读（浏览器语音合成）
+- 生成中途可停止，已输出的内容会保留
+- **Token 与上下文统计**：
+  - 输入栏右侧的「上下文」用量环显示当前占用百分比（≥80% 变黄、≥95% 变红），点开是上下文窗口浮层：显示「已用 X / 窗口 (Z%)」、分布条与图例，逐项列出 **系统提示词、工具（时间信息）、记忆（用户画像 / 长期记忆）、用户消息、助手回复、预设消息、草稿、剩余空间** 的 token 数与占比；同时显示模型、窗口来源、上次实际输入与缓存命中、上次回复用量，以及因「上下文消息数量」限制被忽略的较早消息条数
+  - 估算按字符数（中文约 1.6 字/token，英文约 4 字符/token）；每次回复拿到提供商返回的 `prompt_tokens` 后会自动校准总量，分项按比例重算；草稿实时计入估算
+  - 每条助手回复底部显示 `↑ 输入 ↓ 输出` 用量按钮（无 usage 时显示 `≈ 估算`），点开是 Token 用量详情：合计、输入（缓存命中 / 缓存写入 / 未缓存）、输出（思考 / 回答）、首响应 / 首输出 / 总耗时 / 速度，以及当前话题累计（合计、输入、输出、缓存命中率、回复条数）；OpenAI 兼容、Anthropic、Gemini 三种协议的缓存与思考 token 都会归一化
+  - 上下文窗口按模型名推断（DeepSeek / GPT / Claude / Gemini / Kimi / Qwen / GLM 等），可在浮层里「设置上下文窗口…」为当前模型指定或恢复默认（保存在该提供商的 `modelContextWindows` 中）
+  - 偏好设置里可关闭「显示 Token 和上下文统计」，或关闭详情里的「话题累计 Token」
+- 多话题：每个助手拥有独立的话题空间（提示词、模型、权限互不影响），话题列表只显示当前助手的话题；自动生成标题、置顶、重命名、删除、全文搜索、记住上次打开的话题
+- 模型切换浮层，每个话题可以单独指定模型
+- **模型与对话** 里可设置系统提示词、温度和默认模型
+
+**网页搜索（Web Search / Web Fetch）**
+- 这两个工具统一列在「设置 → 网页搜索」里管理，不放入助手的「本地工具」列表；每个工具（Web Search、Web Fetch）各有一个总开关，并可分别选择执行方式：**本地**或**云端处理**
+- **Web Search · 本地搜索**：WebUI 服务端调用搜索 API，把结果以 function calling（`search_web`）交给模型，要求模型用 `[cite:id]` 标注来源
+  - 已接入 **Brave Search API**（`api.search.brave.com/res/v1/web/search`，使用 Brave API Key）与 **DeepSeek 官方 Search API**（`api.deepseek.com/v1/tools/search`，使用 DeepSeek API Key；留空时自动尝试供应商列表里的 DeepSeek 供应商密钥）
+  - 可选每次返回的结果条数（1–20，默认 10）；设置页内置「测试本地搜索」，可直接试搜并查看结果或错误详情
+- **Web Fetch · 本地抓取**：WebUI 服务端直接请求网页（Chrome UA、跟随重定向、自动识别 UTF-8 / GBK 等编码），移除脚本 / 样式 / 导航 / 页脚等噪声后把正文转成 Markdown；超过 100,000 字符会截断，模型可通过 `fetch_url` 的 `start_index` 按每段 10,000 字符继续读取；出于安全考虑拒绝本机与内网地址，不支持登录 / 付费墙页面
+- **云端处理**：请求里附带供应商原生的搜索 / 抓取工具，由模型在云端直接完成——
+  - Gemini：`google_search`（搜索）、`url_context`（抓取）
+  - Claude（仅 Anthropic 官方接口 `api.anthropic.com`；兼容中转会提示不支持）：`web_search_20250305`、`web_fetch_20250910` 服务端工具
+  - OpenRouter：`openrouter:web_search`、`openrouter:web_fetch`；通义千问 DashScope：`enable_search`；智谱、Vercel、MiMo：内置 `web_search`
+  - DeepSeek 官方供应商（baseUrl 或名称 / ID 含 deepseek）：使用该供应商的 API Key 调用 DeepSeek 官方 `/v1/tools/search`、`/v1/tools/fetch`
+  - 其它普通 OpenAI 兼容中转 / 模型不支持云端模式，选中时会给出明确提示并建议改用本地模式
+- 工具调用支持三种协议（OpenAI 兼容流式 / 非流式 tool_calls 多轮循环、Anthropic `tool_use` + `tool_result`、Gemini `functionCall` + `functionResponse`，并保留 thoughtSignature）；最多 8 轮；本地搜索 / 抓取与 DeepSeek 云端工具共用同一工具循环
+- 回复中会显示工具活动卡片（「网页搜索 · 关键词 · N 条结果」「网页抓取 · 标题 · 字符数」，可展开查看来源列表、抓取卡片带原文链接），`[cite:id]` 会渲染为可点击的编号来源角标；工具记录随消息保存在本地，刷新后仍可查看；多轮请求的 Token 用量会累计汇总
+- 修改设置后立即作用于下一次回复；本地 / 云端模式会体现在上下文的「工具」分项估算中
+
+**外观与设置**
+- 浅色 / 深色 / 跟随系统，配色取自 Kelivo 默认的 Material 3 主题
+- 桌面布局：64px 导航栏 + 300px 侧边栏 + 聊天区（侧边栏可收起）
+- 响应式：平板 / 手机上侧边栏变成抽屉
+- 空状态带建议卡片，未配置提供商时有引导提示
+- 设置弹窗采用 Kelivo 风格：桌面端是左侧「搜索设置」+ 分类列表（偏好设置、供应商、助手、默认模型、网页搜索、MCP、工作区、技能、快捷短语、指令注入、世界书、记忆、语音服务、网络代理、数据备份、关于）+ 右侧内容
+- **手机宽度（≤720px）下的设置**与原版 App 一致，是整屏分组列表：顶部返回箭头 + 「设置」、圆角搜索框、按「通用设置 / 模型与服务 / 数据设置 / 关于」分组的白色圆角卡片（图标 + 名称 + 右侧箭头，「颜色模式」一行显示当前值并可点开底部弹层切换跟随系统 / 浅色 / 深色）；点任意一行进入全屏子页（顶部返回 + 标题），右下设置入口在欢迎页或顶栏齿轮
+
+**助手（Assistant）**
+- 设置 → 助手：助手列表（头像、名称、系统提示词预览、复制、删除），点右上角 `+` 新建
+- 助手详情复刻 Kelivo 的十个分页，左侧切换、右侧卡片式设置：
+  - **基础设置**：名称、温度 / Top-p / 上下文消息数量 / 最大 Token 数（各自带独立开关与滑块）、使用助手头像、使用助手名字、流式输出、聊天模型、聊天背景
+  - **提示词**：系统提示词（支持 `{date}` `{time}` `{cur_datetime}` `{model_id}` `{model_name}` `{locale}` `{timezone}` `{nickname}` `{assistant_name}` 变量，可从文件导入）、独立对话系统提示 / 指令注入开关、追加当前时间（含 ISO 8601 选项）、聊天内容模板（`{{ message }}` 等变量与预览）、预设对话信息
+  - **记忆**：使用长期记忆 / 允许回忆过去对话开关、记忆列表（添加、编辑、删除、去重整理）；开启长期记忆后，记忆会随系统提示词发送
+  - **本地工具**：图像生成、浏览器控制、时间信息、剪切板、文字转语音、询问用户、计算器、应用控制；其中「时间信息」会实际把当前时间注入系统提示词
+  - **快捷短语**：按助手维护常用短语列表
+  - **自定义请求**：自定义请求头（`Name: Value` 每行一个，合并进请求头）与自定义请求体（JSON，合并进请求体，仅 OpenAI 兼容接口）
+  - **正则替换**：按 JavaScript 正则规则在渲染前处理助手回复
+  - 技能 / MCP / 委派分页暂为占位说明
+- **切换助手（位于话题栏）**：侧边栏话题列表上方是当前助手卡片（头像、名称、话题数量），点开即可在弹出菜单里切换助手，菜单显示每个助手的话题数与提示词预览，当前项带勾选；底部还有「管理助手…」「新建助手」入口
+  - 与原版一致，切换助手会同时切换整个话题空间：话题列表只列出该助手的话题，并自动打开它上次打开的话题（没有则打开最近的话题）；各助手分别记住上次停留的话题
+  - 新建话题自动归属于当前助手；助手配有自己的聊天模型时，模型胶囊与顶栏副标题会同步显示；话题的回复使用该助手的系统提示词与参数
+  - 当前助手与打开的话题会保存下来，刷新或重启后保持；顶栏副标题显示「助手名 · 模型名（供应商）」
+- 也可在设置 → 助手详情右上角「设为当前助手」切换到该助手的话题空间；删除助手时它的话题会并入默认助手
+- 助手的模型参数、系统提示词、模板、预设消息、时间追加、正则规则都会实际用于发送请求；用量、上下文条数、流式开关同样生效
+
+**记忆（长期记忆）**
+- 设置 → 记忆：复刻原版 Kelivo 的记忆设置页，包含「记忆模式（使用旧版记忆）」「记忆模型（处理模型 / 启用思考）」「记忆注入（每类注入条数 1–100）」「提示词语言（自动 / 中文 / English）」「提示词模板（记忆规则、Gatekeeper、Extract、Smart Add、Profile Distiller、旧版记忆迁移，支持编辑 / 恢复默认）」「全部记忆（记忆列表、用户画像、旧版记忆、流程追踪、记忆说明）」
+- **全部记忆**：搜索、按范围（全部 / 仅全局 / 助手）、类型（身份 / 工作流 / 语气 / 指令）、状态（活跃 / 已归档）筛选；多选后批量归档 / 恢复 / 删除；「添加记忆」可新建，编辑 / 删除单条
+- **新建 / 编辑记忆**：内容、类型、范围（全局 / 仅本助手）；选择「仅本助手」时可指定所属助手
+- **用户画像**：希望怎么称呼我、性别、代词、偏好语言、时区、职业、所在地七个内置字段，以及可添加 / 编辑 / 清除的自定义字段
+- 记忆注入：在助手「记忆」分页开启「使用长期记忆」后，对话会将生效的全局记忆与该助手范围内的记忆、以及用户画像整理成 `<user_profile>` / `<user_memory>` 区块附在系统提示词中，并受「每类注入条数」限制；开启「使用旧版记忆」时只使用助手自己的旧版记忆列表
+- 与原版一致，记忆属于具体助手或全局范围；原版备份中的记忆与用户画像可完整导入，导出备份时也会一并写入
+
+**数据**
+- 全部保存在本机 `data/store.json`（设置、供应商、助手、话题、记忆、用户画像）
+- 无账号、无遥测；除了你配置的模型提供商，不会访问任何外部服务
+- 设置 → 数据备份：可导出与原版 Kelivo 相同格式的备份（ZIP：`manifest.json` + `settings.json` + `database/kelivo.db`，记忆与用户画像也在其中），原版 Kelivo 可直接恢复；也可从本机文件恢复（支持原版 Kelivo `.zip` 与旧 JSON 备份）
+- **WebDAV 备份恢复**：在同一个页面填写服务器地址、用户名与密码后，可以「测试连接」「立即备份」（上传 `kelivo_backup_<时间>.zip`，原版 Kelivo 可直接恢复）、查看云端备份列表并一键恢复。备份通过服务端转发，不受浏览器 CORS 限制
+  - 云端列表会同时识别本 WebUI 的 `.json` 旧备份和原版 Kelivo 客户端的 `.zip` 备份（文件名形如 `kelivo_backup_<时间>.zip`）
+  - 原版 Kelivo 的 ZIP 备份可直接「恢复」导入：解析其中的 `database/kelivo.db`，把对话、消息（含深度思考内容）、供应商、助手、记忆条目与用户画像迁移到 WebUI；加密 `.kbackup` 备份会显示为不可恢复（需先在原版 Kelivo 中解密）
+  - **导入原版 ZIP 后会在 `data/kelivo-source.zip` 保留原始归档，导出时以它为底做差异合并**（见 `kelivo-merge.mjs`）：只把 WebUI 里实际改过的供应商 / 助手 / 话题 / 消息 / 记忆 / 画像写回原版数据库与 `settings.json`，附件（`upload/`、`images/`、`skills/` 等）、tool_call / 图片 / 文件消息分段、message_prompt_rows、extension_entity_rows、技能 / MCP / 世界书等原版专属载荷逐字节保留，所以导出包大小与原版备份一致，且原版 Kelivo 能直接恢复
+  - 没导入过原版 ZIP 时退回「投影导出」：按原版 schema v9 从零生成数据库（不含附件）；两套导出都会写入原版校验器认可的字段类型与 `businessEntityRowIds`，仅 WebUI 自有的记忆偏好不会写进原版设置
+  - 导入 Kelivo ZIP 与导出 Kelivo 备份都依赖 Node.js 22.5+ 内置的 `node:sqlite`；更旧的 Node 版本会给出明确提示
+  - 恢复前会自动把当前数据存到 `data/auto-backups/before-restore-时间.json`（保留最近 10 份）
+  - 若数据目录里存在 `data/webdav.json`（格式 `{"url":"…","username":"…","password":"…"}`），首次打开备份页会自动预填这份配置；也可以直接在界面里修改并保存
+- 用 `KELIVO_DATA=/某个目录` 可以换数据目录
+- 用 `PORT` / `HOST` 可以改监听地址（默认 `127.0.0.1:4173`）
+
+> ⚠️ API 密钥以明文形式存在 `data/store.json` 里，只适合本机单人使用——不要把服务暴露到公网。
+
+## 没有 API Key 也能试
+
+项目自带一个极小的 OpenAI 兼容模拟上游：
+
+```bash
+node tools/mock-upstream.mjs          # → http://127.0.0.1:4999/v1
+PORT=4180 KELIVO_DATA=./dev-data node server.mjs
+```
+
+在设置里添加一个 Base URL 为 `http://127.0.0.1:4999/v1`、密钥留空的提供商，点**获取模型**（`kelivo-demo`、`kelivo-demo-mini`）并保存，就能离线体验完整的流式链路（带思考过程和 Markdown）。
+
+## 目录结构
+
+```
+kelivo-web/
+├─ server.mjs              # 零依赖 HTTP 服务：静态文件、本地存储、聊天代理（SSE）、Kelivo 格式备份读写（也被云端适配复用）
+├─ cloud/app.mjs           # 云端共用的 /api 处理器：复刻 server.mjs 的聊天/模型/搜索测试，存储层换成 KV/Blob
+├─ cloud/cloudflare.mjs    # Cloudflare Workers 入口（KV 绑定 + Static Assets）
+├─ cloud-functions/        # EdgeOne Makers 云函数目录（api/[[default]].js → /api/*，使用 Blob 存储）
+├─ wrangler.jsonc          # Cloudflare Workers 配置（静态资源 public/、nodejs_compat、KELIVO_KV 自动预置）
+├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数）
+├─ kelivo-merge.mjs        # 以 data/kelivo-source.zip 为底的差异合并导出（保留附件与原版专属数据）
+├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、本地抓取、云端原生工具与执行器
+├─ kelivo-schema.sql       # 原版 Kelivo 数据库（schema v9）的建表/索引/触发器语句，导出 ZIP 时用于建库
+├─ tools/mock-upstream.mjs # 用于离线测试的 OpenAI 兼容模拟上游
+├─ tools/mock-webdav.mjs   # 用于离线测试的模拟 WebDAV 服务（PROPFIND/GET/PUT）
+├─ public/
+│  ├─ index.html           # 应用外壳
+│  ├─ styles.css           # 设计变量（浅色/深色）+ 全部界面样式
+│  ├─ icons.js             # 内联 SVG 图标集 + Kelivo 三环 Logo
+│  ├─ markdown.js          # Markdown 渲染器 + 代码高亮 + 数学公式接入
+│  ├─ memory-prompts.js    # 原版中文默认记忆提示词模板
+│  ├─ katex/               # 本地内置的 KaTeX（CSS/JS/字体，约 600 KB）
+│  └─ app.js               # 状态、渲染、流式对话、设置、记忆、持久化
+└─ data/store.json         # 运行时生成（设置 / 提供商 / 助手 / 话题 / 记忆 / 画像），已在 .gitignore 中忽略
+```
+
+### HTTP 接口
+
+| 接口 | 方法 | 用途 |
+| --- | --- | --- |
+| `/api/store` | GET / PUT | 读取 / 保存本地数据（设置、提供商、助手、话题、记忆、用户画像） |
+| `/api/models` | POST | 按提供商配置拉取模型列表 |
+| `/api/websearch/test` | POST | 用当前本地搜索配置（Brave / DeepSeek）执行一次测试搜索 |
+| `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`error`、`done`）；启用 Web Search / Web Fetch 时自动处理 function calling 工具循环 |
+| `/api/backup/export-kelivo` | POST | 按原版 Kelivo 备份格式（ZIP，含 `database/kelivo.db`）导出当前数据 |
+| `/api/backup/import-kelivo` | POST | 上传原版 Kelivo ZIP 备份并转换为本地数据（含记忆与用户画像），同时保留原始 ZIP 供合并导出 |
+| `/api/backup/drop-source` | POST | 丢弃 `kelivo-source.zip`（从旧 JSON 备份恢复时调用，之后导出退回投影导出） |
+| `/api/webdav/test` | POST | 测试 WebDAV 目录是否可访问 |
+| `/api/webdav/list` | POST | 列出 WebDAV 目录下的备份（`PROPFIND Depth: 1`） |
+| `/api/webdav/backup` | POST | 上传当前数据到 WebDAV（`PUT kelivo_backup_<时间>.zip`，Kelivo 格式） |
+| `/api/webdav/restore` | POST | 下载指定备份并覆盖本地数据（先写本地安全备份） |
+| `/api/health` | GET | 健康检查 |
+
+## 已知限制
+
+- 只支持纯文本对话——没有图片/PDF 附件、MCP、工作区/终端（数学公式由 KaTeX 渲染，但 Mermaid 图表仍按代码块显示）；工具调用仅实现 Web Search / Web Fetch（本地搜索 / 云端处理），多轮工具调用的中间结果不写回话题历史（只保留最终回复与工具卡片）
+- 助手的「本地工具」里只有「时间信息」实际生效；其余开关、`允许回忆过去对话`、`独立对话指令注入` 等会被保存但暂未实现对应能力
+- 记忆：WebUI 不运行原版的后台自动整理流程（Gatekeeper / Extract / Smart Add / Profile Distiller 只是可编辑的提示词模板，不会自动调用模型生成记忆），也不支持流程追踪记录；新建、编辑、导入导出、用户画像与记忆注入均已实现
+- 设置中的 MCP、工作区、技能、快捷短语（全局）、指令注入、世界书、语音服务、网络代理为占位页；助手的技能 / MCP / 委派分页同样暂未接入
+- 不支持多标签页同步：同时打开两个标签页保存时会互相覆盖
+- 历史记录保存方式很简单（每次保存整份覆盖写入）
+- WebDAV 凭据和 API 密钥一样明文保存在本机 `data/store.json` / `data/webdav.json` 中，请勿把服务暴露到公网；备份文件（Kelivo 格式 ZIP 与旧 JSON）同样包含这些设置与密钥，请放在可信的目录
+
+## 协议
+
+本仓库的 WebUI 代码按现状提供，供个人使用。Kelivo 本身采用 AGPL-3.0 协议；本项目仅借鉴其设计与产品思路。
