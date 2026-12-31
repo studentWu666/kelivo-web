@@ -33,6 +33,7 @@ import {
   testLocalSearch,
 } from './web-tools.mjs';
 import { createMemoryPlan, isMemoryToolName } from './memory-tools.mjs';
+import { createImageToolPlan, isImageToolName } from './image-tools.mjs';
 
 // import.meta.url is not always available outside Node (e.g. Workers runtime);
 // the cloud adapters never touch the filesystem, so a fallback directory is fine.
@@ -752,7 +753,7 @@ export async function streamGemini(payload, write, signal) {
 const MAX_TOOL_ROUNDS = 8;
 
 export function planIsActive(plan) {
-  return !!(plan && (plan.search || plan.fetch || plan.memory));
+  return !!(plan && (plan.search || plan.fetch || plan.memory || plan.image));
 }
 
 function usageAdd(totals, ev) {
@@ -774,7 +775,8 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
   }
   if (!args || typeof args !== 'object') args = {};
   const memory = isMemoryToolName(name);
-  const tool = memory ? plan.memory : name === SEARCH_TOOL_NAME ? plan.search : name === FETCH_TOOL_NAME ? plan.fetch : null;
+  const image = isImageToolName(name);
+  const tool = memory ? plan && plan.memory : image ? plan && plan.image : name === SEARCH_TOOL_NAME ? plan.search : name === FETCH_TOOL_NAME ? plan.fetch : null;
   const input = memory
     ? {
       id: String(args.id || args.entry_id || ''),
@@ -792,22 +794,34 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
         ? args.fields.map((f) => ({ key: String((f && f.key) || ''), value: String((f && f.value) || '') }))
         : [],
     }
-    : name === SEARCH_TOOL_NAME
-      ? { query: String(args.query == null ? '' : args.query) }
-      : {
-        url: String(args.url == null ? '' : args.url),
-        method: String(args.method || 'GET'),
-        max_length: Number.isFinite(Number(args.max_length)) ? Number(args.max_length) : null,
-        start_index: Number.isFinite(Number(args.start_index)) ? Math.max(0, Math.floor(Number(args.start_index))) : 0,
-        raw: args.raw === true,
-      };
+    : image
+      ? { image_id: String(args.image_id || args.path || '') }
+      : name === SEARCH_TOOL_NAME
+        ? { query: String(args.query == null ? '' : args.query) }
+        : {
+          url: String(args.url == null ? '' : args.url),
+          method: String(args.method || 'GET'),
+          max_length: Number.isFinite(Number(args.max_length)) ? Number(args.max_length) : null,
+          start_index: Number.isFinite(Number(args.start_index)) ? Math.max(0, Math.floor(Number(args.start_index))) : 0,
+          raw: args.raw === true,
+        };
   write({ type: 'tool_start', id: callId, name, via: tool ? tool.via : '', label: tool ? tool.label : '', input });
   let res;
   try {
-    res = memory ? await plan.memory.run(name, args, signal) : await executeWebTool(plan, name, args, signal);
+    if (memory) res = await plan.memory.run(name, args, signal);
+    else if (image) {
+      if (!tool) {
+        const msg = 'view_image is not enabled for this conversation';
+        res = { ok: false, error: msg, content: JSON.stringify({ type: 'tool_error', error: 'tool_disabled', tool: name, message: msg }) };
+      } else {
+        res = await tool.run(args);
+      }
+    } else {
+      res = await executeWebTool(plan, name, args, signal);
+    }
   } catch (err) {
     const msg = String((err && err.message) || err);
-    res = { ok: false, error: msg, content: msg };
+    res = { ok: false, error: msg, content: JSON.stringify({ type: 'tool_error', error: 'tool_failed', tool: name, message: msg }) };
   }
   const ev = { type: 'tool_end', id: callId, name, ok: !!res.ok, summary: res.summary || '', error: res.error || '' };
   if (res.action) ev.action = res.action;
@@ -816,6 +830,7 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
   if (res.title) ev.title = res.title;
   if (res.url) ev.url = res.url;
   if (res.totalLength != null) ev.totalLength = res.totalLength;
+  if (res.imageId) ev.imageId = res.imageId;
   write(ev);
   if (memory && res.ok && res.changed) {
     write({
@@ -830,7 +845,7 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
       legacy: res.legacy || null,
     });
   }
-  return String(res.content || '');
+  return { content: String(res.content || ''), images: Array.isArray(res.images) ? res.images : [] };
 }
 
 function withCitationsPrompt(system, plan) {
@@ -961,8 +976,15 @@ export async function chatOpenAI(payload, write, signal, plan) {
     if (replayReasoning && roundReasoning) assistantMsg.reasoning_content = roundReasoning;
     msgs.push(assistantMsg);
     for (const c of calls) {
-      const content = await executeToolForLoop(plan, write, c.id, c.name, c.args, signal);
-      msgs.push({ role: 'tool', tool_call_id: c.id, content });
+      const result = await executeToolForLoop(plan, write, c.id, c.name, c.args, signal);
+      msgs.push({ role: 'tool', tool_call_id: c.id, content: result.content });
+      if (result.images.length) {
+        const parts = [{ type: 'text', text: `Image returned by view_image (${c.id}):` }];
+        for (const img of result.images) {
+          parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.base64}`, detail: 'high' } });
+        }
+        msgs.push({ role: 'user', content: parts });
+      }
     }
   }
   write({ type: 'delta', text: '\n\n（工具调用轮数已达上限，停止继续调用工具。）' });
@@ -1010,7 +1032,7 @@ export async function chatAnthropic(payload, write, signal, plan) {
         if (!b) continue;
         if (b.type === 'text' && b.text) { write({ type: 'delta', text: b.text }); roundContent += b.text; }
         else if (b.type === 'thinking' && b.thinking) write({ type: 'reasoning', text: b.thinking });
-        else if (b.type === 'tool_use' && (b.name === SEARCH_TOOL_NAME || b.name === FETCH_TOOL_NAME || isMemoryToolName(b.name))) {
+        else if (b.type === 'tool_use' && (b.name === SEARCH_TOOL_NAME || b.name === FETCH_TOOL_NAME || isMemoryToolName(b.name) || isImageToolName(b.name))) {
           const id = String(b.id || `toolu_${crypto.randomUUID().slice(0, 8)}`);
           const input = b.input && typeof b.input === 'object' ? b.input : {};
           calls.push({ id, name: b.name, args: input, block: { type: 'tool_use', id, name: b.name, input } });
@@ -1056,7 +1078,7 @@ export async function chatAnthropic(payload, write, signal, plan) {
       for (const idx of orderedIdx) {
         const b = blocks.get(idx);
         if (!b || b.type !== 'tool_use') continue;
-        if (b.name !== SEARCH_TOOL_NAME && b.name !== FETCH_TOOL_NAME && !isMemoryToolName(b.name)) continue;
+        if (b.name !== SEARCH_TOOL_NAME && b.name !== FETCH_TOOL_NAME && !isMemoryToolName(b.name) && !isImageToolName(b.name)) continue;
         let input = {};
         if (b.inputJson) {
           try { input = JSON.parse(b.inputJson); } catch { input = {}; }
@@ -1089,7 +1111,13 @@ export async function chatAnthropic(payload, write, signal, plan) {
     const results = [];
     for (const c of calls) {
       const out = await executeToolForLoop(plan, write, c.id, c.name, c.args, signal);
-      results.push({ type: 'tool_result', tool_use_id: c.id, content: out });
+      const resultContent = out.images.length
+        ? [
+          { type: 'text', text: out.content || '(no output)' },
+          ...out.images.map((img) => ({ type: 'image', source: { type: 'base64', media_type: img.mime, data: img.base64 } })),
+        ]
+        : out.content;
+      results.push({ type: 'tool_result', tool_use_id: c.id, content: resultContent });
     }
     msgs.push({ role: 'user', content: results });
   }
@@ -1138,7 +1166,7 @@ export async function chatGemini(payload, write, signal, plan) {
           const clone = { functionCall: { name: fc.name, args: fc.args || {} } };
           if (part.thoughtSignature) clone.thoughtSignature = part.thoughtSignature;
           respParts.push(clone);
-          if (fc.name === SEARCH_TOOL_NAME || fc.name === FETCH_TOOL_NAME || isMemoryToolName(fc.name)) {
+          if (fc.name === SEARCH_TOOL_NAME || fc.name === FETCH_TOOL_NAME || isMemoryToolName(fc.name) || isImageToolName(fc.name)) {
             calls.push({ id: `call_${crypto.randomUUID().slice(0, 8)}`, name: fc.name, args: fc.args && typeof fc.args === 'object' ? fc.args : {} });
           }
         }
@@ -1176,7 +1204,11 @@ export async function chatGemini(payload, write, signal, plan) {
     const responseParts = [];
     for (const c of calls) {
       const out = await executeToolForLoop(plan, write, c.id, c.name, c.args, signal);
-      responseParts.push({ functionResponse: { name: c.name, response: { result: out } } });
+      responseParts.push({ functionResponse: { name: c.name, response: { result: out.content } } });
+      for (const img of out.images) {
+        responseParts.push({ text: `Image returned by view_image (${c.id}):` });
+        responseParts.push({ inlineData: { mimeType: img.mime, data: img.base64 } });
+      }
     }
     contents.push({ role: 'user', parts: responseParts });
   }
@@ -1238,6 +1270,9 @@ async function handleChat(req, res) {
     });
     if (memoryPlan) plan = plan || { search: null, fetch: null };
     if (memoryPlan) plan.memory = memoryPlan;
+    const imagePlan = createImageToolPlan(payload, readUploadImage);
+    if (imagePlan) plan = plan || { search: null, fetch: null };
+    if (imagePlan) plan.image = imagePlan;
     const active = planIsActive(plan);
     if (type === 'anthropic') {
       if (active) await chatAnthropic(payload, write, controller.signal, plan);

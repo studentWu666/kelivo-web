@@ -28,6 +28,7 @@ import {
 } from '../server.mjs';
 import { WebToolError, planWebTools, testLocalSearch } from '../web-tools.mjs';
 import { createMemoryPlan } from '../memory-tools.mjs';
+import { createImageToolPlan } from '../image-tools.mjs';
 
 const VERSION = '1.0.0';
 
@@ -157,6 +158,9 @@ async function handleChat(request, storage) {
       });
       if (memoryPlan) plan = plan || { search: null, fetch: null };
       if (memoryPlan) plan.memory = memoryPlan;
+      const imagePlan = createImageToolPlan(payload, async (id) => (storage && typeof storage.getImage === 'function' ? await storage.getImage(id) : null));
+      if (imagePlan) plan = plan || { search: null, fetch: null };
+      if (imagePlan) plan.image = imagePlan;
       const active = planIsActive(plan);
       if (type === 'anthropic') {
         if (active) await chatAnthropic(payload, write, controller.signal, plan);

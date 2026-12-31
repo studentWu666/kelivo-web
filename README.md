@@ -132,6 +132,25 @@ server {
 - **图片会写入 Kelivo ZIP 备份**：导出时图片以原版 Kelivo 的格式保存为 `upload/kw-<图片id>` 文件，并在数据库中写入 `image` 消息分段、`asset_rows` 与 `message_asset_rows`（同时收录进 `manifest.json` 的 `entries`，`scope.files` / `includeFiles` 置为 `true`），原版 Kelivo 可以正常恢复带图消息；导入含图片的 Kelivo ZIP 时，`upload/` 里的图片会自动还原到本地 `data/uploads/` 并挂回对应消息（纯图片消息不再显示占位文本）；无原版归档时的投影导出同样会打包 WebUI 发送的图片
 - 合并导出会保留原版归档里已有的图片与附件，只把 WebUI 新增消息中的图片以新文件追加；图片字节缺失的旧消息回退为 `[图片]` 占位文本。云端版仍不支持 ZIP 备份（见云端说明）
 
+- 上下文用量估算会计入实际发送的图片（被自动收起或排除的图片不计入）；开启「允许模型回读历史图片」后，模型可通过 `view_image` 按需回看当前对话中的任意历史图片
+
+**上下文压缩与图片上下文（与原版 APP 对齐）**
+- 顶栏右侧「…」对话菜单提供：**本对话自动压缩**开关、**立即压缩**、**压缩与清空记录**、**图片上下文**、**清空上下文（N 条消息）**
+- **自定义压缩**对话框与 APP 的布局与选项对齐：
+  - 压缩范围：保留最近原文（可调保留最近用户轮数）/ 全部历史 / 较早历史 / 较近历史；对话框实时显示「压缩 N 条消息」
+  - 压缩方式：文本摘要 / OpenAI 原生压缩（见下方差异说明）；摘要模板（内置通用 / 代码 / 写作 / 研究 / 角色扮演，可自定义）；压缩模型（可选任意提供商 / 模型）；在新对话中继续
+  - 压缩重点（可选）、原文与附件（附件文字与工具结果、保留我的原话）、背景与工具（参考系统提示、世界书与记忆、包含指令注入、已读工具结果转为引用、用摘要匹配世界书关键词）
+  - 「本地预览」不调用模型，直接展示完整提示词与预计压缩条数；「开始压缩」调用所选模型生成摘要（长内容自动按 24,000 字符分块、携带上一段摘要逐步合并）
+  - 压缩后原消息仍保留在聊天记录中，但不再发送给模型；系统提示词中注入 `[Earlier conversation summary]` 摘要块，聊天中和上下文浮层都会显示压缩标记与折叠/撤销
+  - 「在新对话中继续」会创建新话题，沿用压缩摘要并复制未压缩的保留消息；「压缩与清空记录」可查看/撤销每条压缩或清空记录（撤销后对应消息恢复发送），也可清空全部记录
+- **自动压缩**：开启「本对话自动压缩」后，每次发送前若估算上下文占用达到触发比例（默认 0.8），会按「保留最近原文」策略自动摘要更早内容并提示；设置保存在该话题的 `compression` 字段
+- **摘要模板**：模板管理支持搜索、导入 JSON（上传图标）、新建、更多菜单（编辑模板 / 复制并修改 / 设为全局默认 / 导出 JSON / 复制 JSON）；模板编辑器支持名称、输出语言（跟随对话 / 简体中文 / English）、摘要提示词（变量 `{content}` `{previous_summary}` `{background}` `{focus}` `{target_tokens}` `{locale}`，提示词未包含历史内容时会自动附上）与「预览发送内容 · 不调用模型」；自定义模板保存在 `settings.summaryTemplates`
+- **图片上下文**：管理本轮使用的图片，原图仍保留在聊天中——
+  - 「自动管理历史图片」默认开启：超过保留张数（6 张）或图片预算（8 MiB）时，按「固定优先 → 新的优先」收起旧图；被收起的图片在消息中变成 `[图片 img_xxx 未随本轮发送…]` 占位文本
+  - 「允许模型回读历史图片」开启后注册原版同名工具 `view_image`（参数 `image_id` / `path`，只允许读取本对话中的图片 id），模型可随时重新查看历史图片；工具结果按三家协议附带图片内容（OpenAI 额外图片 user 消息、Anthropic `tool_result` 图片块、Gemini `inlineData`）
+  - 「本轮发送 X / Y 张」实时显示可发送数量；每一张图片可**排除**本轮发送、**固定**以优先保留，或**再次添加到输入框**
+- 上下文压缩与图片上下文数据保存在 WebUI 话题对象（`contextOps` / `compression` / `imageContext`）中；云端版无需额外接口即可使用（压缩模型调用复用 `/api/chat` 非流式请求）
+
 **外观与设置**
 - 浅色 / 深色 / 跟随系统，配色取自 Kelivo 默认的 Material 3 主题
 - 桌面布局：64px 导航栏 + 300px 侧边栏 + 聊天区（侧边栏可收起）
@@ -174,13 +193,15 @@ server {
 
 **与原版 APP 的工具同步范围与差异**
 - 已对齐（同一套工具名 / 参数 / 返回 / 使用说明）：`search_web`、`kelivo_fetch`、`memory_read`、`memory_search_profile`、`memory_update`、`memory_edit`、`memory_delete`、`update_user_profile`、`chat_search`，以及旧版模式下的 `create_memory` / `edit_memory` / `delete_memory`；助手字段 `memoryWriteScope`、`allowPastConversationRecall` 会随原版备份导入 / 合并导出
-- **不在同步范围**：原版的设备本地工具（时间 / 剪贴板 / 日历 / 位置 / 通知等）、工作区工具（`shell` / `read_file` / `write_file` / 编辑 / 目录 / glob / grep / `view_image`）、第三方 MCP 服务器、子代理工具、供应商云端原生搜索 / 抓取（由各供应商自己的协议定义，不是 APP 注册给模型的函数工具）
+- **不在同步范围**：原版的设备本地工具（时间 / 剪贴板 / 日历 / 位置 / 通知等）、工作区工具（`shell` / `read_file` / `write_file` / 编辑 / 目录 / glob / grep）、第三方 MCP 服务器、子代理工具、供应商云端原生搜索 / 抓取（由各供应商自己的协议定义，不是 APP 注册给模型的函数工具）；`view_image` 以「回读本对话历史图片」的形式单独接入（见「上下文压缩与图片上下文」）
 - **已知差异**：
   1. `search_web` 的本地搜索服务由 WebUI 的 Brave / DeepSeek Search 配置驱动，原版 APP 可按设备选择更多搜索后端；工具名、参数与 `items[]` 结构一致，但结果来源和条数由 WebUI 设置决定（没有预合成 `answer` 时不输出该字段）
   2. `kelivo_fetch` 的本地实现是 Node 侧等价实现：参数校验、截断提示、错误格式与输出文本结构对齐原版，但 HTML→Markdown 转换器与原版 `html2md` 并非逐字节相同，复杂页面排版可能有细微差异；`fetch` 请求由 WebUI 服务端发出，受服务器网络与部署平台限制（云端平台可能限制内网 / 部分出网），且默认不再额外拦截本机 / 内网地址以保持原版行为，公网部署请自行加访问控制
   3. DeepSeek 云端抓取模式复用 `kelivo_fetch` 名称与 schema，但 DeepSeek 接口只接受 URL（仅 GET），`method=POST`、`headers`、`raw` 等原版本地能力不可用；需要完整抓取能力时请选择「本地抓取」
   4. 原版的对话临时模式（temporary conversation）与自动后台记忆整理 / Gatekeeper / Extract / Profile Distiller / 流程追踪尚未接入；WebUI 只实现了 `memory_update` 的 Smart Add 判定，不自动从对话中提取记忆
   5. 原版工作区 / 设备工具对应的助手开关在 WebUI 中仍只是占位设置
+  6. **上下文压缩**：`自定义压缩` / 自动压缩 / 摘要模板 / 新对话继续 / 压缩记录均按原版交互实现，但「OpenAI 原生压缩」（`/responses/compact` 加密压缩）尚未接入——WebUI 的聊天走 Chat Completions 接口，无法消费加密压缩载荷，选择该项会提示改用「文本摘要」；「包含指令注入」「用摘要匹配世界书关键词」因 WebUI 未接入指令注入 / 世界书，仅保存开关；内置模板中「通用」提示词来自原版数据，代码 / 写作 / 研究 / 角色扮演为依据原版描述编写的等价提示词
+  7. **图片上下文**：自动管理阈值（6 张 / 8 MiB）是 WebUI 设定的默认值（原版阈值未公开）；`view_image` 参数为 `image_id`（WebUI 上传 id，兼容包含 id 的 `path` 字符串，例如 `kelivo-file:///upload/kw-img_xxx.png`），只能访问当前对话中的图片，而不是原版工作区的任意文件路径；压缩与图片上下文状态不会写进原版 Kelivo ZIP 备份（导出时被压缩消息仍按原文保留）
 
 **数据**
 - 全部保存在本机 `data/store.json`（设置、供应商、助手、话题、记忆、用户画像）
@@ -226,6 +247,7 @@ kelivo-web/
 ├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、云端原生工具与三家协议工具注册
 ├─ kelivo-fetch.mjs        # 原版 @kelivo/fetch（kelivo_fetch）协议：参数校验、GET/POST、HTML→Markdown、截断与错误文本
 ├─ memory-tools.mjs        # 原版记忆工具：memory_read/search_profile/update/edit/delete、update_user_profile、chat_search 与旧版工具、Smart Add
+├─ image-tools.mjs         # 原版 view_image 工具：按图片 id 回读本对话历史图片（限本对话 id，三家协议附带图片结果）
 ├─ kelivo-schema.sql       # 原版 Kelivo 数据库（schema v9）的建表/索引/触发器语句，导出 ZIP 时用于建库
 ├─ tools/mock-upstream.mjs # 用于离线测试的 OpenAI 兼容模拟上游
 ├─ tools/mock-webdav.mjs   # 用于离线测试的模拟 WebDAV 服务（PROPFIND/GET/PUT）
@@ -249,7 +271,7 @@ kelivo-web/
 | `/api/websearch/test` | POST | 用当前本地搜索配置（Brave / DeepSeek）执行一次测试搜索 |
 | `/api/uploads` | POST | 上传聊天图片（PNG / JPEG / WebP / GIF，单张 ≤ 5 MB），返回 `{ ok, image: { id, mime, name, width, height, size } }` |
 | `/api/uploads/:id` | GET | 读取已上传的聊天图片（`message.images[].id` 引用；本地读 `data/uploads/`，云端读 KV / Blob） |
-| `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`memory_changed`、`error`、`done`）；启用 Web Search / Web Fetch / 记忆工具时自动处理 function calling 工具循环 |
+| `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`memory_changed`、`error`、`done`）；启用 Web Search / Web Fetch / 记忆工具 / view_image 时自动处理 function calling 工具循环 |
 | `/api/backup/export-kelivo` | POST | 按原版 Kelivo 备份格式（ZIP，含 `database/kelivo.db`、聊天图片 `upload/`、`image` 消息分段与 `asset_rows`）导出当前数据 |
 | `/api/backup/import-kelivo` | POST | 上传原版 Kelivo ZIP 备份并转换为本地数据（含记忆、用户画像与聊天图片），同时保留原始 ZIP 供合并导出 |
 | `/api/backup/drop-source` | POST | 丢弃 `kelivo-source.zip`（从旧 JSON 备份恢复时调用，之后导出退回投影导出） |

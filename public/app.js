@@ -188,6 +188,319 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   const CHAT_SEARCH_RULE_ZH = '需要回忆之前聊过的内容时，用 chat_search 按关键词搜索历史对话，不要凭印象作答。';
   const CHAT_SEARCH_RULE_EN = 'When you need to recall something discussed before, use chat_search to search past conversations by keyword. Do not answer from impression.';
 
+  // -------------------------------------------------------------------------
+  // Context compression & image context (native Kelivo APP parity)
+  // -------------------------------------------------------------------------
+
+  const COMPRESSION_SCOPE_LABELS = {
+    keepRecent: '保留最近原文',
+    unlimited: '全部历史',
+    earlier: '较早历史',
+    recent: '较近历史',
+  };
+  const COMPRESSION_METHOD_LABELS = {
+    text: '文本摘要',
+    native: 'OpenAI 原生压缩',
+  };
+  const SUMMARY_LANG_LABELS = {
+    conversation: '跟随对话',
+    zh: '简体中文',
+    en: 'English',
+  };
+
+  const SUMMARY_TEMPLATE_BUILTINS = [
+    {
+      id: 'general',
+      name: '通用',
+      description: '保留当前话题、决定与未解决问题。',
+      scene: 'general',
+      ic: 'message-circle',
+      outputLanguage: 'conversation',
+      builtin: true,
+      prompt: `将对话整理成下一次回复能够直接使用的摘要。不要强行把闲聊改写成项目管理清单。
+
+重点保留：
+1. 用户当前正在讨论什么、希望得到什么。若目标已改变，以最新明确目标为准。
+2. 已确认且继续对话需要的事实、人物和对象指代、时间关系。
+3. 用户明确提出且仍有效的要求、偏好和禁止事项。不要由一次表现推导永久的人格或长期偏好。
+4. 已采纳的决定及关键理由；必要时记录已否决方案，避免再次提出相同建议。
+5. 已完成的事情、尚未回答的问题、需要用户补充的信息。
+6. 后续交流需要保持的语气或关系背景，仅记录原文支持的内容。
+7. 影响理解的重要修订、歧义和不确定性。
+
+可使用“当前话题”“必要背景”“有效要求与决定”“未解决事项”这些标题。
+只保留有内容的部分，不添加空栏目，不制造任务和待办。
+对已结束的话题只留下仍会影响现在的必要信息；不要让旧目标继续支配当前对话。`,
+    },
+    {
+      id: 'code',
+      name: '代码',
+      description: '区分代码改动、实际验证与下一步工作。',
+      scene: 'code',
+      ic: 'folder-code',
+      outputLanguage: 'conversation',
+      builtin: true,
+      prompt: `将对话整理成下一次编码或调试可以直接使用的摘要。
+
+重点保留：
+1. 用户的项目背景、技术栈、运行与测试命令，以及明确约束。
+2. 已完成的代码改动：涉及的文件、函数、行为变化与关键实现细节。
+3. 实际执行过的验证（命令、输出、失败的测试）；未验证的内容不要写成已验证。
+4. 已发现但尚未修复的问题、报错原文与复现步骤。
+5. 已确定的技术决策与理由；已否决的方案避免再次提出。
+6. 下一步工作与需要用户确认的事项。
+
+可使用“当前任务”“代码现状”“验证结果”“未解决问题”“下一步”这些标题。
+只保留有内容的部分，不添加空栏目，不编造未执行的验证。`,
+    },
+    {
+      id: 'writing',
+      name: '写作',
+      description: '保存已采纳文本、结构、文风与编辑要求。',
+      scene: 'writing',
+      ic: 'square-pen',
+      outputLanguage: 'conversation',
+      builtin: true,
+      prompt: `将对话整理成继续写作可以直接使用的摘要。
+
+重点保留：
+1. 写作目标、读者、发布场景与篇幅或格式要求。
+2. 已采纳的文本：保留用户明确认可的原句或段落，以及它们在文中的位置。
+3. 文章结构：已确定的标题、章节顺序与各部分要点。
+4. 文风与语气要求、禁用词句与格式规范。
+5. 用户提出的修改意见与已完成的修改。
+6. 尚未解决的写作问题与下一步计划。
+
+可使用“写作任务”“已采纳内容”“结构安排”“文风要求”“待办”这些标题。
+只保留有内容的部分，不添加空栏目。`,
+    },
+    {
+      id: 'research',
+      name: '研究',
+      description: '保留证据、来源、数值与不确定性。',
+      scene: 'research',
+      ic: 'search',
+      outputLanguage: 'conversation',
+      builtin: true,
+      prompt: `将对话整理成继续研究可以直接使用的摘要。
+
+重点保留：
+1. 研究问题、范围与时间限制。
+2. 已确认的事实与结论，以及各自的证据来源（链接、文献或数据出处）。
+3. 关键数值、单位、时间与统计口径；区分原始数据与推算。
+4. 存在争议或不确定性的事项，以及不同来源之间的差异。
+5. 已查过的方向与没有结果的方向，避免重复检索。
+6. 下一步需要验证的问题或资料。
+
+可使用“研究问题”“已确认事实”“证据与来源”“数值与口径”“不确定性”“下一步”这些标题。
+只保留有内容的部分，不添加空栏目，不把推测写成事实。`,
+    },
+    {
+      id: 'roleplay',
+      name: '角色扮演',
+      description: '保持场景、人物状态与各角色的知识边界。',
+      scene: 'roleplay',
+      ic: 'user',
+      outputLanguage: 'conversation',
+      builtin: true,
+      prompt: `将对话整理成继续角色扮演可以直接使用的摘要。
+
+重点保留：
+1. 当前场景：地点、时间、氛围与正在发生的事件。
+2. 各角色的当前状态：位置、情绪、伤势、持有物与正在做的事。
+3. 角色之间的关系、称呼与态度变化。
+4. 各角色知道的信息与不知道的信息（知识边界），避免角色说出不该知道的内容。
+5. 已发生的关键剧情、承诺、伏笔与未解决的冲突。
+6. 用户的扮演偏好、禁区与风格要求。
+
+可使用“当前场景”“角色状态”“关系与称呼”“信息边界”“剧情进展”“扮演约定”这些标题。
+只保留有内容的部分，不添加空栏目，不替角色做未发生的事。`,
+    },
+  ];
+
+  const DEFAULT_COMPRESSION_DEFAULTS = {
+    mode: 'off',
+    nativeEnabled: false,
+    templateId: 'general',
+    keepRecentUserTurns: 3,
+    triggerInputRatio: 0.8,
+    targetInputRatio: 0.6,
+    summaryTokens: 4096,
+    includeReference: true,
+    includeAttachmentsAndTools: true,
+    keepUserWords: false,
+    includeInstructionInjection: false,
+    replaceConsumedTools: false,
+    summaryInWorldBookScan: true,
+    providerId: '',
+    modelId: '',
+  };
+
+  const IMAGE_CONTEXT_MAX_IMAGES = 6;
+  const IMAGE_CONTEXT_MAX_BYTES = 8 * 1024 * 1024;
+
+  function clampNumber(v, fallback, min, max) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function compressionDefaults() {
+    if (!state.settings.compressionDefaults || typeof state.settings.compressionDefaults !== 'object') {
+      state.settings.compressionDefaults = Object.assign({}, DEFAULT_COMPRESSION_DEFAULTS);
+    }
+    const d = state.settings.compressionDefaults;
+    d.mode = d.mode === 'auto' ? 'auto' : 'off';
+    d.nativeEnabled = d.nativeEnabled === true;
+    if (!d.templateId) d.templateId = 'general';
+    d.keepRecentUserTurns = Math.round(clampNumber(d.keepRecentUserTurns, 3, 1, 20));
+    d.triggerInputRatio = clampNumber(d.triggerInputRatio, 0.8, 0.3, 0.99);
+    d.targetInputRatio = clampNumber(d.targetInputRatio, 0.6, 0.1, 0.95);
+    d.summaryTokens = Math.round(clampNumber(d.summaryTokens, 4096, 256, 32768));
+    d.includeReference = d.includeReference !== false;
+    d.includeAttachmentsAndTools = d.includeAttachmentsAndTools !== false;
+    d.keepUserWords = d.keepUserWords === true;
+    d.includeInstructionInjection = d.includeInstructionInjection === true;
+    d.replaceConsumedTools = d.replaceConsumedTools === true;
+    d.summaryInWorldBookScan = d.summaryInWorldBookScan !== false;
+    d.providerId = String(d.providerId || '');
+    d.modelId = String(d.modelId || '');
+    return d;
+  }
+
+  function normalizeCustomTemplates() {
+    const raw = Array.isArray(state.settings.summaryTemplates) ? state.settings.summaryTemplates : [];
+    const out = [];
+    const seen = new Set();
+    for (const t of raw) {
+      if (!t || typeof t !== 'object') continue;
+      const id = String(t.id || '').trim();
+      const prompt = String(t.prompt || '');
+      if (!id || !prompt.trim() || seen.has(id)) continue;
+      if (SUMMARY_TEMPLATE_BUILTINS.some((b) => b.id === id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        name: String(t.name || '未命名模板').trim().slice(0, 60) || '未命名模板',
+        description: String(t.description || '').trim().slice(0, 160),
+        scene: String(t.scene || 'custom'),
+        ic: String(t.ic || 'square-pen'),
+        prompt,
+        outputLanguage: ['conversation', 'zh', 'en'].includes(t.outputLanguage) ? t.outputLanguage : 'conversation',
+        builtin: false,
+        createdAt: Number(t.createdAt) || Date.now(),
+        updatedAt: Number(t.updatedAt) || Number(t.createdAt) || Date.now(),
+      });
+    }
+    state.settings.summaryTemplates = out;
+    return out;
+  }
+
+  function allSummaryTemplates() {
+    return SUMMARY_TEMPLATE_BUILTINS.concat(normalizeCustomTemplates());
+  }
+
+  function templateById(id) {
+    const list = allSummaryTemplates();
+    return list.find((t) => t.id === id) || list.find((t) => t.id === 'general') || list[0];
+  }
+
+  function convCompression(conv) {
+    if (!conv) return { mode: 'off', nativeEnabled: false, keepRecentUserTurns: 3, triggerInputRatio: 0.8, targetInputRatio: 0.6, summaryTokens: 4096 };
+    if (!conv.compression || typeof conv.compression !== 'object') conv.compression = {};
+    const c = conv.compression;
+    const d = compressionDefaults();
+    c.mode = c.mode === 'auto' ? 'auto' : 'off';
+    c.nativeEnabled = c.nativeEnabled === true;
+    c.keepRecentUserTurns = Math.round(clampNumber(c.keepRecentUserTurns, d.keepRecentUserTurns || 3, 1, 20));
+    c.triggerInputRatio = clampNumber(c.triggerInputRatio, d.triggerInputRatio || 0.8, 0.3, 0.99);
+    c.targetInputRatio = clampNumber(c.targetInputRatio, d.targetInputRatio || 0.6, 0.1, 0.95);
+    c.summaryTokens = Math.round(clampNumber(c.summaryTokens, d.summaryTokens || 4096, 256, 32768));
+    return c;
+  }
+
+  function convImageContext(conv) {
+    if (!conv) return { automatic: true, allowRecall: false, pinned: [], excluded: [] };
+    if (!conv.imageContext || typeof conv.imageContext !== 'object') conv.imageContext = {};
+    const ic = conv.imageContext;
+    if (ic.automatic === undefined) ic.automatic = true;
+    ic.automatic = !!ic.automatic;
+    ic.allowRecall = !!ic.allowRecall;
+    if (!Array.isArray(ic.pinned)) ic.pinned = [];
+    if (!Array.isArray(ic.excluded)) ic.excluded = [];
+    ic.pinned = ic.pinned.map(String).filter(Boolean);
+    ic.excluded = ic.excluded.map(String).filter(Boolean);
+    return ic;
+  }
+
+  function activeContextState(conv) {
+    const ops = conv && Array.isArray(conv.contextOps) ? conv.contextOps.filter((o) => o && typeof o === 'object') : [];
+    const excluded = new Set();
+    for (const op of ops) {
+      if (Array.isArray(op.excludedIds)) {
+        for (const id of op.excludedIds) if (id) excluded.add(String(id));
+      }
+    }
+    const last = ops.length ? ops[ops.length - 1] : null;
+    const summaryOp = last && last.kind === 'compress' ? last : null;
+    return {
+      ops,
+      last,
+      excludedIds: excluded,
+      summary: summaryOp ? String(summaryOp.summary || '') : '',
+      summaryOp,
+      compressedCount: excluded.size,
+    };
+  }
+
+  function contextMessages(conv) {
+    const msgs = conv && Array.isArray(conv.messages) ? conv.messages : [];
+    const st = activeContextState(conv);
+    if (!st.excludedIds.size) return msgs.slice();
+    return msgs.filter((m) => !m || !st.excludedIds.has(String(m.id)));
+  }
+
+  function computeImageSendPlan(conv, msgs) {
+    const ic = convImageContext(conv);
+    const excluded = new Set(ic.excluded.map(String));
+    const pinned = new Set(ic.pinned.map(String));
+    const entries = [];
+    for (const m of msgs || []) {
+      if (!m || m.role !== 'user' || !Array.isArray(m.images)) continue;
+      for (const im of m.images) {
+        if (!im || !im.id) continue;
+        entries.push({ msgId: String(m.id), id: String(im.id), size: Number(im.size) || 0, meta: im });
+      }
+    }
+    const kept = new Set();
+    const keepList = [];
+    const sizeOf = (e) => (e.size > 0 ? e.size : 300 * 1024);
+    const tryKeep = (e) => {
+      if (!e || kept.has(e.id) || excluded.has(e.id)) return false;
+      if (ic.automatic) {
+        if (keepList.length >= IMAGE_CONTEXT_MAX_IMAGES) return false;
+        const used = keepList.reduce((a, x) => a + sizeOf(x), 0);
+        if (used + sizeOf(e) > IMAGE_CONTEXT_MAX_BYTES) return false;
+      }
+      kept.add(e.id);
+      keepList.push(e);
+      return true;
+    };
+    for (const e of entries) if (pinned.has(e.id)) tryKeep(e);
+    for (let i = entries.length - 1; i >= 0; i--) tryKeep(entries[i]);
+    const byMsg = new Map();
+    for (const e of entries) {
+      let info = byMsg.get(e.msgId);
+      if (!info) {
+        info = { kept: [], dropped: [] };
+        byMsg.set(e.msgId, info);
+      }
+      if (kept.has(e.id)) info.kept.push(e.meta);
+      else info.dropped.push(e.meta);
+    }
+    return { byMsg, kept, excluded, pinned, automatic: ic.automatic, allowRecall: ic.allowRecall, entries };
+  }
+
   const DEFAULT_TITLE = '新话题';
   // Treat both the current and the legacy default title as "untitled".
   function isDefaultTitle(t) {
@@ -1011,7 +1324,13 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         parts.push(memoryText);
       }
     }
-    return { system: parts.join('\n\n'), base: baseText, tools: toolsText, memory: memoryText, memoryProfile };
+    let contextSummaryText = '';
+    const ctxState = activeContextState(conv);
+    if (ctxState.summary) {
+      contextSummaryText = `[Earlier conversation summary]\n${ctxState.summary}`;
+      parts.push(contextSummaryText);
+    }
+    return { system: parts.join('\n\n'), base: baseText, tools: toolsText, memory: memoryText, memoryProfile, contextSummary: contextSummaryText };
   }
 
   function buildSystemForConv(conv, asst, modelInfo) {
@@ -1239,6 +1558,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       `<div class="topbar-sub">${esc(sub)}</div>` +
       `</div>` +
       `<button class="icon-btn" type="button" data-action="open-system-prompt" title="系统提示词" aria-label="系统提示词">${icon('book-open', 19)}</button>` +
+      `<button class="icon-btn" type="button" data-action="open-chat-menu" title="对话菜单 · 压缩上下文与图片" aria-label="对话菜单">${icon('more-horizontal', 19)}</button>` +
       `<button class="icon-btn" type="button" data-action="new-chat" title="新建话题" aria-label="新建话题">${icon('circle-plus', 21)}</button>`;
   }
 
@@ -1403,7 +1723,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   // drops one specific message (used to validate a reply's measured prompt).
   function buildOutgoingForConv(conv, asst, opts) {
     const options = opts || {};
-    const msgs = conv && Array.isArray(conv.messages) ? conv.messages : [];
+    const msgs = contextMessages(conv);
     let raw = [];
     for (const m of msgs) {
       if (!m) continue;
@@ -1417,6 +1737,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const limit = asst && asst.contextCountEnabled ? Math.floor(Number(asst.contextCount) || 0) : 0;
     if (limit > 0 && history.length > limit) history = history.slice(-Math.max(1, limit));
     const dropped = total - history.length;
+    const imgPlan = computeImageSendPlan(conv, history);
 
     let presetsTokens = 0;
     let userTokens = 0;
@@ -1443,12 +1764,27 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         }
       }
       const outMsg = { role: m.role, content };
+      let keptImgs = [];
       if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
-        const refs = m.images.filter((im) => im && im.id).map((im) => ({ id: im.id, mime: im.mime || '' }));
+        const pol = imgPlan.byMsg.get(String(m.id));
+        keptImgs = pol ? pol.kept : m.images.filter((im) => im && im.id);
+        const droppedImgs = pol ? pol.dropped : [];
+        const refs = keptImgs.filter((im) => im && im.id).map((im) => ({ id: im.id, mime: im.mime || '' }));
         if (refs.length) outMsg.images = refs;
+        if (droppedImgs.length) {
+          const notes = droppedImgs
+            .map((im) =>
+              imgPlan.allowRecall
+                ? `[图片 ${im.id} 未随本轮发送，可用 view_image 回读]`
+                : `[图片 ${im.id} 未随本轮发送]`
+            )
+            .join('\n');
+          content = content ? `${content}\n\n${notes}` : notes;
+          outMsg.content = content;
+        }
       }
       outgoing.push(outMsg);
-      const t = estimateTokens(content) + (outMsg.images ? estimateImageTokens(m.images) : 0);
+      const t = estimateTokens(content) + (keptImgs.length ? estimateImageTokens(keptImgs) : 0);
       if (m.role === 'user') {
         userTokens += t;
         userCount++;
@@ -1506,6 +1842,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         const w = webSearchCfg();
         return [w.search.enabled ? w.search.mode : '', w.fetch.enabled ? w.fetch.mode : '', w.search.enabled || w.fetch.enabled ? w.provider : '', w.search.enabled || w.fetch.enabled ? w.resultSize : ''].join('|');
       })(),
+      activeContextState(conv).summary,
+      JSON.stringify(convImageContext(conv)),
       info ? info.model || '' : '',
       info && info.provider ? info.provider.id || '' : '',
     ].join('\u0001');
@@ -1514,7 +1852,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   // Raw (un-templated) outgoing list used only for signature comparison.
   function contextSigList(conv, asst, opts) {
     const options = opts || {};
-    const msgs = conv && Array.isArray(conv.messages) ? conv.messages : [];
+    const msgs = contextMessages(conv);
     let raw = [];
     for (const m of msgs) {
       if (!m) continue;
@@ -1525,6 +1863,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     }
     const limit = asst && asst.contextCountEnabled ? Math.floor(Number(asst.contextCount) || 0) : 0;
     if (limit > 0 && raw.length > limit) raw = raw.slice(-Math.max(1, limit));
+    const imgPlan = computeImageSendPlan(conv, raw);
     const list = [];
     if (asst) {
       for (const p of asst.presets || []) {
@@ -1532,8 +1871,14 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       }
     }
     for (const m of raw) {
-      const imgKey = m.role === 'user' && Array.isArray(m.images) ? m.images.map((im) => (im && im.id) || '').join(',') : '';
-      list.push({ role: m.role, content: String(m.content || '') + (imgKey ? `\u0002img:${imgKey}` : '') });
+      let imgKey = '';
+      if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
+        const pol = imgPlan.byMsg.get(String(m.id));
+        const keptIds = pol ? pol.kept.map((im) => im.id) : m.images.map((im) => (im && im.id) || '');
+        const droppedIds = pol ? pol.dropped.map((im) => im.id) : [];
+        imgKey = `\u0002img:${keptIds.join(',')}\u0002drop:${droppedIds.join(',')}`;
+      }
+      list.push({ role: m.role, content: String(m.content || '') + imgKey });
     }
     return list;
   }
@@ -1899,6 +2244,14 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       (snap.dropped > 0
         ? `<div class="ctx-info-row"><span>较早消息</span><span class="ctx-info-val">已忽略 ${snap.dropped} 条（上限 ${snap.limit} 条）</span></div>`
         : '') +
+      (() => {
+        const st = activeContextState(conv);
+        if (!st.ops.length) return '';
+        const bits = [];
+        if (st.compressedCount) bits.push(`已折叠 ${st.compressedCount} 条消息`);
+        if (st.summary) bits.push(`摘要约 ${fmtInt(estimateTokens(st.summary))} tokens`);
+        return `<div class="ctx-info-row"><span>上下文压缩</span><span class="ctx-info-val">${esc(bits.join(' · ') || '已记录清空')}</span></div>`;
+      })() +
       `</div>` +
       `<div class="ctx-actions">` +
       `<button class="ctx-action-row" type="button" data-action="ctx-set-window">${icon('sliders', 15)}<span>设置上下文窗口…</span>${icon('chevron-right', 15)}</button>` +
@@ -2190,6 +2543,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       const isSearch = name === 'search_web';
       const isFetch = name === 'kelivo_fetch' || name === 'fetch_url';
       const isLegacyFetch = name === 'fetch_url';
+      const isViewImage = name === 'view_image';
       const isRead = name === 'memory_read';
       const isMemSearch = name === 'memory_search_profile';
       const isUpdate = name === 'memory_update';
@@ -2208,6 +2562,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         ic = 'file-text';
         display = t.title || t.url || '';
         if (t.method && t.method !== 'GET') display = `${t.method} ${display}`;
+      } else if (isViewImage) {
+        label = '回读历史图片';
+        ic = 'image';
+        display = t.image_id || '';
       } else if (isRead) {
         label = '记忆读取';
         ic = 'brain';
@@ -2261,6 +2619,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       else if (t.status === 'error') meta = t.error || '失败';
       else if (isSearch) meta = t.itemCount != null ? `${t.itemCount} 条结果` : t.summary || '完成';
       else if (isFetch) meta = t.totalLength != null ? `${fmtInt(t.totalLength)} 字符` : t.summary || '完成';
+      else if (isViewImage) meta = t.summary || (t.status === 'done' ? '已读取' : '完成');
       else if (isRead || isMemSearch || isChatSearch) meta = t.itemCount != null ? `${t.itemCount} 条` : t.summary || '完成';
       else meta = t.summary || '完成';
       const isMemory = isRead || isMemSearch || isUpdate || isEdit || isDelete || isProfile || isChatSearch || isLegacyCreate || isLegacyEdit || isLegacyDelete;
@@ -2405,14 +2764,74 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     elChatScroll.style.backgroundImage = asst && asst.wallpaper ? asst.wallpaper : '';
   }
 
+  function fmtOpTime(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n);
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function contextOpMarkerHtml(op) {
+    if (!op || typeof op !== 'object') return '';
+    if (op.kind === 'clear') {
+      return (
+        `<div class="ctx-op" data-op="${esc(op.id || '')}">` +
+        `<div class="ctx-op-card is-clear">` +
+        `<span class="ctx-op-ic">${icon('archive', 15)}</span>` +
+        `<span class="ctx-op-main"><span class="ctx-op-title">上下文已清空 · ${Number(op.coveredCount) || 0} 条消息</span>` +
+        `<span class="ctx-op-sub">消息仍保留在聊天记录中，但不会再发送给模型</span></span>` +
+        (op.id ? `<button class="ctx-op-btn" type="button" data-action="ctx-undo-op" data-id="${esc(op.id)}" title="撤销这次清空">撤销</button>` : '') +
+        `</div></div>`
+      );
+    }
+    const summary = String(op.summary || '');
+    const covered = Number(op.coveredCount) || (Array.isArray(op.excludedIds) ? op.excludedIds.length : 0);
+    const title = op.inheritedFrom ? '沿用之前对话的压缩摘要' : `已压缩 ${covered} 条消息`;
+    const sub = [op.templateName || '', op.model || '', op.inheritedFrom ? '新对话继续' : fmtOpTime(op.createdAt)].filter(Boolean).join(' · ');
+    return (
+      `<div class="ctx-op" data-op="${esc(op.id || '')}">` +
+      `<details class="ctx-op-card">` +
+      `<summary class="ctx-op-head">` +
+      `<span class="ctx-op-ic">${icon('archive', 15)}</span>` +
+      `<span class="ctx-op-main"><span class="ctx-op-title">${esc(title)}</span>${sub ? `<span class="ctx-op-sub">${esc(sub)}</span>` : ''}</span>` +
+      `<span class="ctx-op-chev">${icon('chevron-down', 15)}</span>` +
+      `</summary>` +
+      `<div class="ctx-op-body">` +
+      `<div class="ctx-op-note">${icon('info', 13)}<span>摘要会作为上下文发送给模型${op.automatic ? '（自动压缩）' : ''}</span></div>` +
+      `<pre class="ctx-op-summary">${esc(summary)}</pre>` +
+      (op.id && !op.inheritedFrom ? `<div class="ctx-op-actions"><button class="ctx-op-btn" type="button" data-action="ctx-undo-op" data-id="${esc(op.id)}">撤销这次压缩</button></div>` : '') +
+      `</div></details></div>`
+    );
+  }
+
   function renderChat() {
     const conv = activeConv();
     applyChatBackgroundNow();
-    if (!conv || !conv.messages.length) {
+    const ops = conv && Array.isArray(conv.contextOps) ? conv.contextOps.filter((o) => o && typeof o === 'object') : [];
+    if (!conv || (!conv.messages.length && !ops.length)) {
       elChatInner.innerHTML = welcomeHtml();
       return;
     }
-    elChatInner.innerHTML = conv.messages.map(messageHtml).join('\n');
+    const byMsg = new Map();
+    const top = [];
+    const msgIds = new Set(conv.messages.map((m) => String(m.id)));
+    for (const op of ops) {
+      const anchor = op.throughMessageId ? String(op.throughMessageId) : '';
+      if (anchor && msgIds.has(anchor)) {
+        if (!byMsg.has(anchor)) byMsg.set(anchor, []);
+        byMsg.get(anchor).push(op);
+      } else {
+        top.push(op);
+      }
+    }
+    let html = top.map((op) => contextOpMarkerHtml(op)).join('');
+    for (const m of conv.messages) {
+      html += messageHtml(m);
+      const list = byMsg.get(String(m.id));
+      if (list) html += list.map((op) => contextOpMarkerHtml(op)).join('');
+    }
+    elChatInner.innerHTML = html;
     if (state.ui.stickBottom) scrollToBottom();
   }
 
@@ -2452,7 +2871,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
 
     const hasText = elComposerInput.value.trim().length > 0;
     const pending = state.pendingImages || [];
-    const readyImages = pending.filter((p) => p.status === 'ready');
+    const readyImages = pending.filter((p) => p.status === 'ready' && !p.excluded);
     const uploadingImages = pending.some((p) => p.status === 'uploading');
     const hasContent = hasText || readyImages.length > 0;
     const sendingHere = !!conv && state.sendingConvId === conv.id;
@@ -2515,6 +2934,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       model: '',
       assistantId: assistantScope(),
       messages: [],
+      compression: { mode: 'off', nativeEnabled: false, keepRecentUserTurns: 3, triggerInputRatio: 0.8, targetInputRatio: 0.6, summaryTokens: 4096 },
+      imageContext: { automatic: true, allowRecall: false, pinned: [], excluded: [] },
+      contextOps: [],
     };
     state.conversations.push(conv);
     return conv;
@@ -2701,7 +3123,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         const dims = it.width && it.height ? `${it.width}×${it.height}` : '';
         const sub = busy ? '处理中…' : [dims, it.size ? fmtBytes(it.size) : ''].filter(Boolean).join(' · ');
         return (
-          `<div class="pimg${busy ? ' busy' : ''}" data-key="${esc(it.key)}" title="${esc(it.name || '')}">` +
+          `<div class="pimg${busy ? ' busy' : ''}${it.excluded ? ' excluded' : ''}${it.pinned ? ' pinned' : ''}" data-key="${esc(it.key)}" title="${esc((it.name || '') + (it.excluded ? ' · 本轮已排除' : '') + (it.pinned ? ' · 已固定' : ''))}">` +
           `<div class="pimg-thumb">${thumb}${busy ? '<span class="pimg-spin"></span>' : ''}</div>` +
           (sub ? `<span class="pimg-sub">${esc(sub)}</span>` : '') +
           `<button class="pimg-x" type="button" data-action="remove-pending-image" data-key="${esc(it.key)}" aria-label="移除图片" title="移除">${icon('x', 13)}</button>` +
@@ -2808,9 +3230,13 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       toast('图片还在处理中，请稍候');
       return;
     }
-    const readyImages = pending.filter((p) => p.status === 'ready' && p.id);
+    const readyAll = pending.filter((p) => p.status === 'ready' && p.id);
+    const readyImages = readyAll.filter((p) => !p.excluded);
     const text = elComposerInput.value.trim();
-    if (!text && !readyImages.length) return;
+    if (!text && !readyImages.length) {
+      if (readyAll.length && !text) toast('本轮图片已全部排除，取消排除或输入文字后再发送');
+      return;
+    }
 
     let conv = activeConv();
     const info = scopeModelInfo(conv);
@@ -2830,6 +3256,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       conv.model = info.model;
       conv.providerId = info.provider.id;
     }
+    const icNow = convImageContext(conv);
+    const pinnedNow = readyImages.filter((p) => p.pinned).map((p) => p.id);
+    if (pinnedNow.length) icNow.pinned = Array.from(new Set([...icNow.pinned, ...pinnedNow]));
+    if (convCompression(conv).mode === 'auto') await maybeAutoCompress(conv);
 
     const now = Date.now();
     const userMsg = { id: uid('m'), role: 'user', content: text, createdAt: now };
@@ -2952,6 +3382,24 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         memoryModel: buildMemoryModelPayload(),
       };
     }
+    {
+      const ic = convImageContext(conv);
+      if (ic.allowRecall) {
+        const imgs = [];
+        const seen = new Set();
+        for (const m of conv.messages) {
+          if (!m || !Array.isArray(m.images)) continue;
+          for (const im of m.images) {
+            if (!im || !im.id || seen.has(im.id)) continue;
+            seen.add(im.id);
+            imgs.push({ id: im.id, mime: im.mime || '', width: im.width || 0, height: im.height || 0 });
+            if (imgs.length >= 200) break;
+          }
+          if (imgs.length >= 200) break;
+        }
+        if (imgs.length) payload.imageTools = { allowRecall: true, images: imgs };
+      }
+    }
     if (asst) {
       if (asst.topPEnabled) payload.topP = Math.min(1, Math.max(0, Number(asst.topP)));
       if (asst.maxTokensEnabled && Number(asst.maxTokens) > 0) payload.maxTokens = Math.floor(Number(asst.maxTokens));
@@ -3033,6 +3481,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
               max_length: inp.max_length != null ? Number(inp.max_length) : null,
               start_index: inp.start_index != null ? Number(inp.start_index) : 0,
               raw: inp.raw === true,
+              image_id: inp.image_id ? String(inp.image_id) : '',
               id_arg: inp.id ? String(inp.id) : '',
               type: inp.type ? String(inp.type) : '',
               content: inp.content ? String(inp.content) : '',
@@ -3062,6 +3511,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
             if (ev.title) item.title = ev.title;
             if (ev.url) item.url = ev.url;
             if (ev.totalLength != null) item.totalLength = ev.totalLength;
+            if (ev.imageId) item.image_id = String(ev.imageId);
             item.finishedAt = Date.now();
             schedulePaint();
             lastStreamSave = 0;
@@ -3563,11 +4013,11 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   // Dialogs
   // -------------------------------------------------------------------------
 
-  function openDialog(html, bind) {
+  function openDialog(html, bind, cls) {
     const wrap = document.createElement('div');
     wrap.className = 'modal-backdrop';
     wrap.style.zIndex = '100';
-    wrap.innerHTML = `<div class="dialog" role="dialog" aria-modal="true">${html}</div>`;
+    wrap.innerHTML = `<div class="dialog${cls ? ' ' + cls : ''}" role="dialog" aria-modal="true">${html}</div>`;
     document.body.appendChild(wrap);
     wrap.addEventListener('mousedown', (e) => {
       if (e.target === wrap) wrap.remove();
@@ -3621,6 +4071,1587 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       }
     );
   }
+
+  // -------------------------------------------------------------------------
+  // Context compression: planning, prompt building, model call & apply
+  // -------------------------------------------------------------------------
+
+  function compOptionsFromUi(ui) {
+    return {
+      scope: ui.scope,
+      method: ui.method,
+      templateId: ui.templateId,
+      providerId: ui.providerId,
+      modelId: ui.modelId,
+      keepRecentUserTurns: ui.keepRecentUserTurns,
+      newConversation: !!ui.newConversation,
+      focus: ui.focus,
+      summaryTokens: ui.summaryTokens,
+      includeAttachmentsAndTools: !!ui.includeAttachmentsAndTools,
+      keepUserWords: !!ui.keepUserWords,
+      includeReference: !!ui.includeReference,
+      includeInstructionInjection: !!ui.includeInstructionInjection,
+      replaceConsumedTools: !!ui.replaceConsumedTools,
+      summaryInWorldBookScan: !!ui.summaryInWorldBookScan,
+    };
+  }
+
+  function compressionModelFor(conv, opts) {
+    const o = opts || {};
+    const d = compressionDefaults();
+    const pid = String(o.providerId || d.providerId || '');
+    let mid = String(o.modelId || d.modelId || '');
+    let provider = pid ? state.providers.find((p) => p.id === pid) : null;
+    let model = mid;
+    if (!provider || !model) {
+      const info = resolveModel(conv);
+      if (info) {
+        provider = info.provider;
+        model = info.model;
+      }
+    }
+    if (!provider || !model) {
+      const fallback = defaultModelInfo();
+      if (fallback) {
+        provider = fallback.provider;
+        model = fallback.model;
+      }
+    }
+    if (!provider || !model) throw new Error('还没有可用的模型，请先添加模型提供商');
+    return { provider, model };
+  }
+
+  function compressionPlanForConv(conv, opts) {
+    const o = opts || {};
+    const active = contextMessages(conv).filter(
+      (m) =>
+        m &&
+        (m.role === 'user' || m.role === 'assistant') &&
+        !m.error &&
+        (String(m.content || '').trim() || (m.role === 'user' && Array.isArray(m.images) && m.images.length))
+    );
+    const msgs = active.filter((m) => m.id !== state.activeAssistantId);
+    const n = msgs.length;
+    const scope = ['keepRecent', 'unlimited', 'earlier', 'recent'].includes(o.scope) ? o.scope : 'keepRecent';
+    let summarize = [];
+    let kept = [];
+    let keepTurns = 0;
+    if (scope === 'unlimited') {
+      summarize = msgs.slice();
+      kept = [];
+    } else if (scope === 'keepRecent') {
+      keepTurns = Math.round(clampNumber(o.keepRecentUserTurns, 3, 1, 20));
+      const userIdx = [];
+      for (let i = 0; i < n; i++) if (msgs[i].role === 'user') userIdx.push(i);
+      const cut = userIdx.length > keepTurns ? userIdx[userIdx.length - keepTurns] : 0;
+      summarize = msgs.slice(0, cut);
+      kept = msgs.slice(cut);
+    } else if (scope === 'earlier' || scope === 'recent') {
+      const half = Math.floor(n / 2);
+      if (half < 1) {
+        summarize = [];
+        kept = msgs.slice();
+      } else if (scope === 'earlier') {
+        summarize = msgs.slice(0, half);
+        kept = msgs.slice(half);
+      } else {
+        summarize = msgs.slice(n - half);
+        kept = msgs.slice(0, n - half);
+      }
+    }
+    const excludedIds = summarize.map((m) => String(m.id));
+    const idSet = new Set(excludedIds);
+    let throughMessageId = '';
+    for (let i = (conv.messages || []).length - 1; i >= 0; i--) {
+      const m = conv.messages[i];
+      if (m && idSet.has(String(m.id))) {
+        throughMessageId = String(m.id);
+        break;
+      }
+    }
+    const prevState = activeContextState(conv);
+    return {
+      msgs: summarize,
+      kept,
+      excludedIds,
+      throughMessageId,
+      previousSummary: prevState.summary || '',
+      totalInContext: n,
+      scope,
+      keepTurns,
+    };
+  }
+
+  function compressionMaterial(conv, plan, opts) {
+    const o = opts || {};
+    const includeAtt = o.includeAttachmentsAndTools !== false;
+    const replaceTools = !!o.replaceConsumedTools;
+    const lines = [];
+    for (const m of plan.msgs || []) {
+      let content = String(m.content || '').trim();
+      const imgs = m.role === 'user' && Array.isArray(m.images) ? m.images.filter((im) => im && im.id) : [];
+      if (imgs.length) {
+        const tag = imgs.map((im) => `[图片 ${im.id}${im.width && im.height ? ` ${im.width}x${im.height}` : ''}]`).join(' ');
+        content = content ? `${content}\n${tag}` : tag;
+      }
+      if (includeAtt && Array.isArray(m.tools) && m.tools.length) {
+        const tl = m.tools.map((t) => {
+          const name = (t && t.name) || 'tool';
+          if (replaceTools) {
+            const ref = (t && (t.title || t.query || t.url)) || '';
+            return `[已读工具结果引用：${name}${ref ? ` · ${String(ref).slice(0, 120)}` : ''}]`;
+          }
+          const detail = [t && (t.query || t.url || t.title || ''), t && (t.summary || ''), t && (t.error || '')]
+            .filter(Boolean)
+            .join(' · ');
+          return `[工具 ${name}${detail ? `：${String(detail).slice(0, 300)}` : ''}]`;
+        });
+        content = content ? `${content}\n${tl.join('\n')}` : tl.join('\n');
+      }
+      if (!content) continue;
+      lines.push(`${m.role === 'assistant' ? 'Assistant' : 'User'}: ${content}`);
+    }
+    return lines.join('\n\n');
+  }
+
+  function compressionBackground(conv, opts) {
+    const o = opts || {};
+    if (o.includeReference === false) return '';
+    const asst = assistantOfConv(conv);
+    const base = asst ? asst.systemPrompt : state.settings.systemPrompt;
+    const parts = [];
+    if (String(base || '').trim()) parts.push(String(base).trim());
+    if (asst) {
+      if (!memCfg().legacyMode) {
+        const inj = buildMemoryInjectionParts(asst, conv);
+        if (inj.text) parts.push(inj.text);
+      }
+      const mems = (asst.memories || []).filter((m) => m && String(m.content || '').trim());
+      if (mems.length) parts.push('<memories>\n' + mems.map((m) => `- ${String(m.content).trim()}`).join('\n') + '\n</memories>');
+    }
+    let text = parts.join('\n\n');
+    if (text.length > 20000) text = text.slice(0, 20000) + '\n…（背景已截断）';
+    return text;
+  }
+
+  function compressionPromptInputs(conv, opts) {
+    const o = opts || {};
+    const template = templateById(o.templateId);
+    const background = compressionBackground(conv, o);
+    const lang = resolvedMemoryPromptLang() === 'en' ? 'en-US' : 'zh-CN';
+    const locale = template.outputLanguage === 'zh' ? 'zh-CN' : template.outputLanguage === 'en' ? 'en-US' : lang;
+    const targetTokens = Math.round(clampNumber(o.summaryTokens, compressionDefaults().summaryTokens || 4096, 256, 32768));
+    return {
+      template,
+      background,
+      locale,
+      targetTokens,
+      focus: String(o.focus || '').trim(),
+      keepUserWords: !!o.keepUserWords,
+    };
+  }
+
+  function fillCompressionTemplate(template, vars) {
+    const prompt = String((template && template.prompt) || '');
+    const has = (k) => prompt.includes('{' + k + '}');
+    const out = prompt.replace(/\{(content|previous_summary|background|focus|target_tokens|locale)\}/g, (_, k) =>
+      vars[k] == null ? '' : String(vars[k])
+    );
+    const extra = [];
+    if (!has('content')) extra.push('## 对话内容\n' + vars.content);
+    if (vars.previous_summary && !has('previous_summary')) extra.push('## 更早内容的已有摘要\n' + vars.previous_summary);
+    if (vars.background && !has('background')) extra.push('## 背景（系统提示词、记忆与用户画像）\n' + vars.background);
+    if (vars.focus && !has('focus')) extra.push('## 压缩重点\n' + vars.focus);
+    if (vars.keepUserWords) extra.push('## 额外要求\n尽量保留用户原话与关键措辞，必要时用引号直接引用。');
+    if (!has('target_tokens')) extra.push(`## 长度要求\n摘要控制在约 ${vars.target_tokens} tokens 以内；只保留有内容的栏目。`);
+    if (!has('locale')) {
+      extra.push('## 输出语言\n' + (vars.locale === 'en-US' ? 'Write the summary in English.' : '请使用简体中文输出摘要。'));
+    }
+    return [out.trim(), ...extra].filter(Boolean).join('\n\n---\n\n');
+  }
+
+  function buildCompressionPreview(conv, opts) {
+    const plan = compressionPlanForConv(conv, opts);
+    const inputs = compressionPromptInputs(conv, opts);
+    const material = compressionMaterial(conv, plan, opts);
+    const prompt = fillCompressionTemplate(inputs.template, {
+      content: material,
+      previous_summary: plan.previousSummary || '',
+      background: inputs.background,
+      focus: inputs.focus,
+      target_tokens: inputs.targetTokens,
+      locale: inputs.locale,
+      keepUserWords: inputs.keepUserWords,
+    });
+    return { plan, template: inputs.template, prompt, material };
+  }
+
+  function splitCompressionText(text, size) {
+    const s = String(text || '');
+    if (s.length <= size) return [s];
+    const chunks = [];
+    let rest = s;
+    while (rest.length > size) {
+      let cut = rest.lastIndexOf('\n', size);
+      if (cut < Math.floor(size * 0.5)) cut = size;
+      chunks.push(rest.slice(0, cut));
+      rest = rest.slice(cut).replace(/^\n+/, '');
+    }
+    if (rest) chunks.push(rest);
+    return chunks;
+  }
+
+  async function callCompressionModel(modelInfo, prompt) {
+    const { provider, model } = modelInfo;
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: {
+          type: provider.type || 'openai',
+          baseUrl: provider.baseUrl || '',
+          apiKey: provider.apiKey || '',
+          id: provider.id || '',
+          name: provider.name || '',
+        },
+        model,
+        system: '',
+        messages: [{ role: 'user', content: prompt }],
+        stream: false,
+      }),
+    });
+    if (!res.ok || !res.body) {
+      const raw = await res.text().catch(() => '');
+      throw new Error(extractError(raw, res.status));
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let text = '';
+    let errMsg = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data) continue;
+        let ev;
+        try {
+          ev = JSON.parse(data);
+        } catch (err) {
+          continue;
+        }
+        if (ev.type === 'delta' && ev.text) text += ev.text;
+        else if (ev.type === 'error') errMsg = String(ev.message || '压缩模型返回错误');
+      }
+    }
+    if (errMsg) throw new Error(errMsg);
+    return text.trim();
+  }
+
+  async function runCompressionNow(conv, opts, onProgress) {
+    const built = buildCompressionPreview(conv, opts);
+    const plan = built.plan;
+    if (!plan.excludedIds.length) throw new Error('没有符合条件的可压缩消息（当前压缩范围为空）');
+    if (!built.material.trim()) throw new Error('选中的消息没有可压缩的文字内容');
+    const modelInfo = compressionModelFor(conv, opts);
+    const inputs = compressionPromptInputs(conv, opts);
+    const chunks = splitCompressionText(built.material, 24000);
+    let summary = plan.previousSummary || '';
+    for (let i = 0; i < chunks.length; i++) {
+      if (onProgress) onProgress(i + 1, chunks.length);
+      const prompt = fillCompressionTemplate(inputs.template, {
+        content: chunks[i],
+        previous_summary: summary,
+        background: inputs.background,
+        focus: inputs.focus,
+        target_tokens: inputs.targetTokens,
+        locale: inputs.locale,
+        keepUserWords: inputs.keepUserWords,
+      });
+      const out = await callCompressionModel(modelInfo, prompt);
+      if (!out) throw new Error('压缩模型返回了空摘要');
+      summary = out;
+    }
+    return { summary: String(summary || '').trim(), plan, template: inputs.template, modelInfo };
+  }
+
+  function rememberCompressionOptions(opts) {
+    const d = compressionDefaults();
+    d.templateId = opts.templateId || d.templateId;
+    d.keepRecentUserTurns = Math.round(clampNumber(opts.keepRecentUserTurns, d.keepRecentUserTurns, 1, 20));
+    d.includeReference = opts.includeReference !== false;
+    d.includeAttachmentsAndTools = opts.includeAttachmentsAndTools !== false;
+    d.keepUserWords = !!opts.keepUserWords;
+    d.includeInstructionInjection = !!opts.includeInstructionInjection;
+    d.replaceConsumedTools = !!opts.replaceConsumedTools;
+    d.summaryInWorldBookScan = opts.summaryInWorldBookScan !== false;
+    d.summaryTokens = Math.round(clampNumber(opts.summaryTokens, d.summaryTokens, 256, 32768));
+    if (opts.providerId) d.providerId = String(opts.providerId);
+    if (opts.modelId) d.modelId = String(opts.modelId);
+    state.settings.compressionDefaults = d;
+  }
+
+  function applyCompressionOp(conv, plan, summary, opts, template, modelInfo, extra) {
+    const now = Date.now();
+    const op = {
+      id: uid('cop'),
+      kind: 'compress',
+      createdAt: now,
+      throughMessageId: plan.throughMessageId || '',
+      excludedIds: plan.excludedIds.slice(),
+      coveredCount: plan.excludedIds.length,
+      summary: String(summary || ''),
+      previousSummary: plan.previousSummary || '',
+      templateId: template ? template.id : '',
+      templateName: template ? template.name : '',
+      model: modelInfo ? modelInfo.model : '',
+      providerId: modelInfo && modelInfo.provider ? modelInfo.provider.id : '',
+      method: 'text',
+      focus: String(opts.focus || ''),
+      keepTurnCount: plan.keepTurns || 0,
+      automatic: !!(extra && extra.automatic),
+    };
+    conv.contextOps = Array.isArray(conv.contextOps) ? conv.contextOps : [];
+    conv.contextOps.push(op);
+    conv.updatedAt = now;
+    return op;
+  }
+
+  function createContinuationConversation(conv, out, opts, plan) {
+    const now = Date.now();
+    const nc = {
+      id: uid('c'),
+      title: `${conv.title || DEFAULT_TITLE} · 继续`,
+      createdAt: now,
+      updatedAt: now,
+      pinned: false,
+      providerId: conv.providerId || '',
+      model: conv.model || '',
+      assistantId: conv.assistantId || '',
+      messages: (plan.kept || []).map((m) => Object.assign({}, m)),
+      compression: Object.assign({}, convCompression(conv), { mode: 'off' }),
+      imageContext: { automatic: true, allowRecall: false, pinned: [], excluded: [] },
+      contextOps: [
+        {
+          id: uid('cop'),
+          kind: 'compress',
+          createdAt: now,
+          throughMessageId: '',
+          excludedIds: [],
+          coveredCount: plan.excludedIds.length,
+          summary: out.summary,
+          templateId: out.template.id,
+          templateName: out.template.name,
+          model: out.modelInfo.model,
+          providerId: out.modelInfo.provider.id,
+          method: 'text',
+          focus: String(opts.focus || ''),
+          inheritedFrom: conv.id,
+          automatic: false,
+        },
+      ],
+    };
+    state.conversations.push(nc);
+    return nc;
+  }
+
+  async function maybeAutoCompress(conv) {
+    if (!conv || conv.id === state.creatingContinuationId) return;
+    const cc = convCompression(conv);
+    if (cc.mode !== 'auto') return;
+    if (state.compressingConvId) return;
+    const snap = contextSnapshot(conv);
+    if (!snap.window || !snap.ratio || snap.ratio < cc.triggerInputRatio) return;
+    const d = compressionDefaults();
+    const opts = {
+      scope: 'keepRecent',
+      method: 'text',
+      templateId: d.templateId || 'general',
+      providerId: d.providerId || '',
+      modelId: d.modelId || '',
+      keepRecentUserTurns: cc.keepRecentUserTurns,
+      newConversation: false,
+      focus: '',
+      summaryTokens: cc.summaryTokens || d.summaryTokens || 4096,
+      includeAttachmentsAndTools: d.includeAttachmentsAndTools !== false,
+      keepUserWords: !!d.keepUserWords,
+      includeReference: d.includeReference !== false,
+      includeInstructionInjection: !!d.includeInstructionInjection,
+      replaceConsumedTools: !!d.replaceConsumedTools,
+      summaryInWorldBookScan: d.summaryInWorldBookScan !== false,
+    };
+    let base;
+    try {
+      base = compressionPlanForConv(conv, opts);
+    } catch (err) {
+      return;
+    }
+    if (!base.excludedIds.length) return;
+    state.compressingConvId = conv.id;
+    toast('上下文接近上限，正在自动压缩历史…');
+    try {
+      const out = await runCompressionNow(conv, opts);
+      applyCompressionOp(conv, out.plan, out.summary, opts, out.template, out.modelInfo, { automatic: true });
+      await saveNow();
+      if (state.activeId === conv.id) {
+        renderChat();
+        updateComposer();
+      }
+      toast(`已自动压缩 ${out.plan.excludedIds.length} 条消息`);
+    } catch (err) {
+      toast('自动压缩失败：' + String((err && err.message) || err));
+    } finally {
+      state.compressingConvId = null;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Context operations: undo, clear, records, chat menu
+  // -------------------------------------------------------------------------
+
+  function undoContextOp(opId) {
+    const conv = activeConv();
+    if (!conv || !Array.isArray(conv.contextOps) || !conv.contextOps.length) return;
+    let idx = opId ? conv.contextOps.findIndex((o) => o && String(o.id) === String(opId)) : -1;
+    if (idx < 0 && !opId) idx = conv.contextOps.length - 1;
+    if (idx < 0) {
+      toast('找不到这条上下文操作记录');
+      return;
+    }
+    const op = conv.contextOps[idx];
+    conv.contextOps.splice(idx, 1);
+    conv.updatedAt = Date.now();
+    saveSoon(0);
+    renderChat();
+    renderTopbar();
+    updateComposer();
+    toast(op && op.kind === 'clear' ? '已撤销清空上下文' : '已撤销压缩');
+  }
+
+  function confirmClearContext(conv) {
+    if (!conv) return;
+    const included = contextMessages(conv).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error);
+    if (!included.length) {
+      toast('当前上下文已经是空的');
+      return;
+    }
+    confirmDialog({
+      title: '清空上下文？',
+      message: `将清空当前上下文中的 ${included.length} 条消息。聊天记录仍会保留，但模型之后的回复将不再读取这些内容。`,
+      confirmText: '清空上下文',
+      danger: true,
+      onConfirm: () => {
+        const ids = included.map((m) => String(m.id));
+        conv.contextOps = Array.isArray(conv.contextOps) ? conv.contextOps : [];
+        conv.contextOps.push({
+          id: uid('cop'),
+          kind: 'clear',
+          createdAt: Date.now(),
+          throughMessageId: ids[ids.length - 1] || '',
+          excludedIds: ids,
+          coveredCount: ids.length,
+        });
+        conv.updatedAt = Date.now();
+        saveSoon(0);
+        renderChat();
+        renderTopbar();
+        updateComposer();
+        toast(`已清空上下文（${ids.length} 条消息）`);
+      },
+    });
+  }
+
+  function openChatMenu(anchor) {
+    closePopovers();
+    const conv = activeConv();
+    if (!conv) {
+      toast('请先打开一个话题');
+      return;
+    }
+    const cc = convCompression(conv);
+    const contextCount = contextMessages(conv).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error).length;
+    const el = document.createElement('div');
+    el.className = 'popover chat-menu-popover';
+    el.style.minWidth = '238px';
+    el.innerHTML =
+      `<div class="popover-item chat-menu-toggle" role="button" tabindex="0" data-cm="auto">` +
+      `${icon('sparkles', 16)}<span class="pi-label">本对话自动压缩</span>${sw(cc.mode === 'auto', '')}` +
+      `</div>` +
+      `<button class="popover-item" type="button" data-cm="compress">${icon('archive', 16)}<span class="pi-label">立即压缩</span><span class="pi-hint">${icon('chevron-right', 14)}</span></button>` +
+      `<button class="popover-item" type="button" data-cm="records">${icon('clock', 16)}<span class="pi-label">压缩与清空记录</span><span class="pi-hint">${icon('chevron-right', 14)}</span></button>` +
+      `<button class="popover-item" type="button" data-cm="images">${icon('image', 16)}<span class="pi-label">图片上下文</span><span class="pi-hint">${icon('chevron-right', 14)}</span></button>` +
+      `<div class="popover-sep"></div>` +
+      `<button class="popover-item danger" type="button" data-cm="clear">${icon('trash', 16)}<span class="pi-label">清空上下文</span><span class="pi-hint">${contextCount} 条消息</span></button>`;
+    document.body.appendChild(el);
+    positionPopover(el, anchor.getBoundingClientRect(), 'below');
+    el.querySelectorAll('[data-cm]').forEach((node) => {
+      node.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const act = node.dataset.cm;
+        if (act === 'auto') {
+          const cur = convCompression(conv);
+          cur.mode = cur.mode === 'auto' ? 'off' : 'auto';
+          saveSoon(200);
+          const swEl = node.querySelector('.switch');
+          if (swEl) swEl.classList.toggle('on', cur.mode === 'auto');
+          toast(cur.mode === 'auto' ? '已开启本对话自动压缩' : '已关闭本对话自动压缩');
+          return;
+        }
+        closePopovers();
+        if (act === 'compress') openCompressionDialog(conv.id);
+        else if (act === 'records') openContextRecordsDialog(conv.id);
+        else if (act === 'images') openImageContextDialog(conv.id);
+        else if (act === 'clear') confirmClearContext(conv);
+      });
+    });
+  }
+
+  function openContextRecordsDialog(convId) {
+    const conv = state.conversations.find((c) => c.id === convId) || activeConv();
+    if (!conv) return;
+    const wrap = openDialog('', (wrap, close) => {
+      const render = () => {
+        const ops = (Array.isArray(conv.contextOps) ? conv.contextOps : []).slice().reverse();
+        const rows = ops.length
+          ? ops
+              .map((op) => {
+                const isClear = op.kind === 'clear';
+                const title = isClear
+                  ? `清空上下文 · ${Number(op.coveredCount) || 0} 条消息`
+                  : `压缩 ${Number(op.coveredCount) || (Array.isArray(op.excludedIds) ? op.excludedIds.length : 0)} 条消息`;
+                const meta = isClear
+                  ? fmtOpTime(op.createdAt)
+                  : [op.templateName || '', op.model || '', op.automatic ? '自动' : '', fmtOpTime(op.createdAt)].filter(Boolean).join(' · ');
+                const body = isClear
+                  ? '<div class="rec-note">这些消息仍保留在聊天中，但不会被发送给模型。</div>'
+                  : `${op.focus ? `<div class="rec-note">压缩重点：${esc(op.focus)}</div>` : ''}<pre class="rec-summary">${esc(String(op.summary || ''))}</pre>`;
+                return (
+                  `<div class="rec-item${isClear ? ' is-clear' : ''}" data-op="${esc(op.id || '')}">` +
+                  `<div class="rec-head"><span class="rec-ic">${icon('archive', 15)}</span><span class="rec-title">${esc(title)}</span><span class="rec-meta">${esc(meta)}</span></div>` +
+                  body +
+                  `<div class="rec-actions"><button class="text-btn" type="button" data-rec-undo="${esc(op.id || '')}">撤销这条记录</button></div>` +
+                  `</div>`
+                );
+              })
+              .join('')
+          : `<div class="cmp-empty">${icon('clock', 22)}<span>暂无压缩或清空记录</span></div>`;
+        wrap.querySelector('.dialog').innerHTML =
+          `<div class="cmp-head"><div class="cmp-head-side"></div><h3>压缩与清空记录</h3><button class="icon-btn" type="button" data-rec="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+          `<div class="cmp-body"><p class="cmp-sub">当前对话的上下文操作记录（最新的在最上面）。撤销后对应消息会重新发送给模型。</p><div class="rec-list">${rows}</div></div>` +
+          `<div class="cmp-foot"><button class="text-btn cmp-foot-side" type="button" data-rec="undo-last"${ops.length ? '' : ' disabled'}>撤销最近一次</button><button class="cmp-start danger" type="button" data-rec="clear-all"${ops.length ? '' : ' disabled'}>清空全部记录</button></div>`;
+      };
+      wrap.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-rec], [data-rec-undo]');
+        if (!btn) return;
+        if (btn.dataset.recUndo) {
+          conv.contextOps = (conv.contextOps || []).filter((o) => String(o.id) !== String(btn.dataset.recUndo));
+          conv.updatedAt = Date.now();
+          saveSoon(0);
+          renderChat();
+          updateComposer();
+          render();
+          toast('已撤销该记录');
+          return;
+        }
+        const act = btn.dataset.rec;
+        if (act === 'close') {
+          close();
+        } else if (act === 'undo-last') {
+          if (conv.contextOps && conv.contextOps.length) {
+            conv.contextOps.pop();
+            conv.updatedAt = Date.now();
+            saveSoon(0);
+            renderChat();
+            updateComposer();
+            render();
+            toast('已撤销最近一次操作');
+          }
+        } else if (act === 'clear-all') {
+          if (!conv.contextOps || !conv.contextOps.length) return;
+          confirmDialog({
+            title: '清空全部上下文记录？',
+            message: '所有压缩与清空记录都会被移除，模型将重新看到完整的对话历史。',
+            confirmText: '清空全部',
+            danger: true,
+            onConfirm: () => {
+              conv.contextOps = [];
+              conv.updatedAt = Date.now();
+              saveSoon(0);
+              renderChat();
+              updateComposer();
+              render();
+              toast('已清空全部上下文记录');
+            },
+          });
+        }
+      });
+      render();
+    }, 'cmp-dialog rec-dialog');
+  }
+
+  // -------------------------------------------------------------------------
+  // Image context manager
+  // -------------------------------------------------------------------------
+
+  function collectImageContextItems(conv) {
+    const items = [];
+    const seen = new Set();
+    for (const it of state.pendingImages || []) {
+      if (!it || it.status !== 'ready' || !it.id) continue;
+      seen.add(String(it.id));
+      items.push({
+        id: String(it.id),
+        name: it.name || it.id,
+        mime: it.mime || '',
+        width: it.width || 0,
+        height: it.height || 0,
+        size: it.size || 0,
+        source: 'pending',
+        key: it.key,
+        excluded: !!it.excluded,
+        pinned: !!it.pinned,
+      });
+    }
+    const msgs = conv && Array.isArray(conv.messages) ? conv.messages : [];
+    const ic = convImageContext(conv);
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.role !== 'user' || !Array.isArray(m.images)) continue;
+      for (const im of m.images) {
+        if (!im || !im.id || seen.has(String(im.id))) continue;
+        seen.add(String(im.id));
+        items.push({
+          id: String(im.id),
+          name: im.name || im.id,
+          mime: im.mime || '',
+          width: im.width || 0,
+          height: im.height || 0,
+          size: im.size || 0,
+          source: 'history',
+          msgId: m.id,
+          excluded: ic.excluded.includes(String(im.id)),
+          pinned: ic.pinned.includes(String(im.id)),
+        });
+      }
+    }
+    return items;
+  }
+
+  function openImageContextDialog(convId) {
+    const conv = state.conversations.find((c) => c.id === convId) || activeConv();
+    if (!conv && !(state.pendingImages || []).length) {
+      toast('请先打开一个话题');
+      return;
+    }
+    const ic = conv ? convImageContext(conv) : { automatic: true, allowRecall: false, pinned: [], excluded: [] };
+    const wrap = openDialog('', (wrap, close) => {
+      const render = () => {
+        const items = collectImageContextItems(conv);
+        const histMsgs = conv ? contextMessages(conv) : [];
+        const plan = conv ? computeImageSendPlan(conv, histMsgs) : null;
+        const rows = items.map((it) => {
+          const willSend = it.source === 'pending' ? !it.excluded : !!(plan && plan.kept.has(it.id));
+          const badge = it.excluded
+            ? '<span class="imgctx-badge is-off">已排除</span>'
+            : willSend
+              ? '<span class="imgctx-badge">本轮发送</span>'
+              : '<span class="imgctx-badge is-muted">已收起</span>';
+          const sub = [it.width && it.height ? `${it.width}×${it.height}` : '', it.size ? `编码后 ${fmtBytes(it.size)}` : '']
+            .filter(Boolean)
+            .join(' · ');
+          const src = `/api/uploads/${encodeURIComponent(it.id)}`;
+          return (
+            `<div class="imgctx-item" data-img="${esc(it.id)}" data-src="${esc(it.source)}">` +
+            `<div class="imgctx-thumb"><img src="${esc(src)}" alt="${esc(it.name)}" loading="lazy" /></div>` +
+            `<div class="imgctx-main">` +
+            `<div class="imgctx-name">${esc(it.name)}</div>` +
+            `<div class="imgctx-sub">${esc(it.id)}</div>` +
+            `<div class="imgctx-sub">${esc(sub || '图片')}</div>` +
+            `<div class="imgctx-state${it.excluded ? ' is-off' : ''}">${badge}${it.pinned ? `<span class="imgctx-pin">${icon('pin', 11)} 已固定</span>` : ''}</div>` +
+            `</div>` +
+            `<div class="imgctx-actions">` +
+            `<button class="ic-btn${it.excluded ? ' active' : ''}" type="button" data-img-act="exclude" data-id="${esc(it.id)}" data-source="${esc(it.source)}" title="${it.excluded ? '恢复本轮发送' : '排除本轮发送'}" aria-label="${it.excluded ? '恢复本轮发送' : '排除本轮发送'}">${icon('image', 17)}</button>` +
+            `<button class="ic-btn${it.pinned ? ' active' : ''}" type="button" data-img-act="pin" data-id="${esc(it.id)}" data-source="${esc(it.source)}" title="${it.pinned ? '取消固定' : '固定（优先保留）'}" aria-label="${it.pinned ? '取消固定' : '固定'}">${icon('pin', 17)}</button>` +
+            `<button class="ic-btn" type="button" data-img-act="add" data-id="${esc(it.id)}" title="再次添加到输入框" aria-label="再次添加到输入框">${icon('plus', 17)}</button>` +
+            `</div>` +
+            `</div>`
+          );
+        }).join('');
+        const total = items.length;
+        const sendCount = items.filter((it) => (it.source === 'pending' ? !it.excluded : !!(plan && plan.kept.has(it.id)))).length;
+        wrap.querySelector('.dialog').innerHTML =
+          `<div class="cmp-head"><div class="cmp-head-side"></div><h3>图片上下文</h3><button class="icon-btn" type="button" data-img-act="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+          `<div class="cmp-body">` +
+          `<p class="cmp-sub">管理本轮使用的图片，原图仍保留在聊天中。</p>` +
+          `<div class="cmp-card">` +
+          `<div class="cmp-toggle-row"><div class="cmp-toggle-main"><div class="cmp-toggle-title">自动管理历史图片</div><div class="cmp-toggle-desc">超过保留张数或图片预算时收起旧图，优先保留你上传的图片。</div></div>${sw(ic.automatic, 'data-img-toggle="automatic"')}</div>` +
+          `<div class="cmp-toggle-row"><div class="cmp-toggle-main"><div class="cmp-toggle-title">允许模型回读历史图片</div><div class="cmp-toggle-desc">允许模型通过 view_image 按需回读本对话的历史图片。关闭后不影响随消息直接发送的图片、历史图片自动管理及工作区文件访问。</div></div>${sw(ic.allowRecall, 'data-img-toggle="allowRecall"')}</div>` +
+          `</div>` +
+          `<div class="imgctx-count-head"><div class="imgctx-count-title">本轮发送 ${sendCount} / ${total} 张</div><div class="cmp-sub">可逐张排除、固定以优先保留，或再次添加到输入框。</div></div>` +
+          `<div class="imgctx-group-label">你上传的图片 ${total}</div>` +
+          (rows ? `<div class="imgctx-list">${rows}</div>` : `<div class="cmp-empty">${icon('image', 22)}<span>还没有图片。在输入框添加或粘贴图片后，可在这里管理。</span></div>`) +
+          `</div>`;
+      };
+      wrap.addEventListener('click', (e) => {
+        const toggle = e.target.closest('[data-img-toggle]');
+        if (toggle) {
+          const field = toggle.dataset.imgToggle;
+          if (field === 'automatic' || field === 'allowRecall') {
+            ic[field] = !ic[field];
+            if (conv) conv.updatedAt = Date.now();
+            saveSoon(150);
+            render();
+          }
+          return;
+        }
+        const btn = e.target.closest('[data-img-act]');
+        if (!btn) return;
+        const act = btn.dataset.imgAct;
+        if (act === 'close') {
+          close();
+          return;
+        }
+        if (act === 'exclude') {
+          const id = btn.dataset.id || '';
+          if (btn.dataset.source === 'pending') {
+            const p = (state.pendingImages || []).find((x) => String(x.id) === id);
+            if (p) p.excluded = !p.excluded;
+            renderPendingImages();
+            updateComposer();
+          } else {
+            const idx = ic.excluded.indexOf(id);
+            if (idx >= 0) ic.excluded.splice(idx, 1);
+            else ic.excluded.push(id);
+            if (conv) conv.updatedAt = Date.now();
+            saveSoon(150);
+          }
+          render();
+          return;
+        }
+        if (act === 'pin') {
+          const id = btn.dataset.id || '';
+          if (btn.dataset.source === 'pending') {
+            const p = (state.pendingImages || []).find((x) => String(x.id) === id);
+            if (p) p.pinned = !p.pinned;
+            renderPendingImages();
+          } else {
+            const idx = ic.pinned.indexOf(id);
+            if (idx >= 0) ic.pinned.splice(idx, 1);
+            else ic.pinned.push(id);
+            if (conv) conv.updatedAt = Date.now();
+            saveSoon(150);
+          }
+          render();
+          return;
+        }
+        if (act === 'add') {
+          const id = btn.dataset.id || '';
+          const items = collectImageContextItems(conv);
+          const it = items.find((x) => x.id === id);
+          if (!it) return;
+          if ((state.pendingImages || []).some((p) => p.id === id)) {
+            toast('这张图片已经在输入框里了');
+            return;
+          }
+          if ((state.pendingImages || []).length >= MAX_PENDING_IMAGES) {
+            toast(`一条消息最多发送 ${MAX_PENDING_IMAGES} 张图片`);
+            return;
+          }
+          state.pendingImages.push({
+            key: uid('pimg'),
+            id: it.id,
+            mime: it.mime || '',
+            name: it.name || it.id,
+            width: it.width || 0,
+            height: it.height || 0,
+            size: it.size || 0,
+            status: 'ready',
+            previewUrl: `/api/uploads/${encodeURIComponent(it.id)}`,
+            excluded: false,
+            pinned: false,
+          });
+          renderPendingImages();
+          updateComposer();
+          render();
+          toast('已添加到输入框');
+        }
+      });
+      render();
+    }, 'cmp-dialog imgctx-dialog');
+  }
+
+  // -------------------------------------------------------------------------
+  // Small dialog helpers & template manager
+  // -------------------------------------------------------------------------
+
+  function openChoicesDialog(opts) {
+    const options = Array.isArray(opts.options) ? opts.options : [];
+    const value = opts.value;
+    openDialog(
+      `<div class="cmp-head"><div class="cmp-head-side"></div><h3>${esc(opts.title || '选择')}</h3><button class="icon-btn" type="button" data-choice="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+        `<div class="cmp-body"><div class="choice-list">` +
+        options
+          .map(
+            (o) =>
+              `<button class="choice-row${o.value === value ? ' selected' : ''}" type="button" data-choice-value="${esc(String(o.value))}">` +
+              `<span class="choice-main"><span class="choice-label">${esc(o.label)}</span>${o.desc ? `<span class="choice-desc">${esc(o.desc)}</span>` : ''}</span>` +
+              `${o.value === value ? icon('check', 18) : ''}` +
+              `</button>`
+          )
+          .join('') +
+        `</div></div>`,
+      (wrap, close) => {
+        wrap.addEventListener('click', (e) => {
+          const btn = e.target.closest('[data-choice-value], [data-choice]');
+          if (!btn) return;
+          if (btn.dataset.choice === 'close') {
+            close();
+            return;
+          }
+          const v = btn.dataset.choiceValue;
+          const picked = options.find((o) => String(o.value) === String(v));
+          close();
+          if (picked && opts.onPick) opts.onPick(picked.value, picked);
+        });
+      },
+      'cmp-dialog choice-dialog'
+    );
+  }
+
+  function openTextPreviewDialog(title, text, note) {
+    openDialog(
+      `<div class="cmp-head"><div class="cmp-head-side"></div><h3>${esc(title || '本地预览')}</h3><button class="icon-btn" type="button" data-preview="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+        `<div class="cmp-body">` +
+        (note ? `<p class="cmp-sub">${esc(note)}</p>` : '') +
+        `<pre class="cmp-preview-text">${esc(text || '')}</pre>` +
+        `</div>` +
+        `<div class="cmp-foot"><button class="btn-ghost cmp-foot-side" type="button" data-preview="close">关闭</button><button class="btn-ghost" type="button" data-preview="copy">${icon('copy', 15)} 复制内容</button></div>`,
+      (wrap, close) => {
+        wrap.addEventListener('click', (e) => {
+          const btn = e.target.closest('[data-preview]');
+          if (!btn) return;
+          if (btn.dataset.preview === 'close') close();
+          else if (btn.dataset.preview === 'copy') {
+            copyText(text || '');
+            toast('已复制发送内容');
+          }
+        });
+      },
+      'cmp-dialog preview-dialog'
+    );
+  }
+
+  function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(String(text || '')).catch(() => {});
+        return;
+      }
+    } catch (err) {
+      /* fall through */
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = String(text || '');
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  function downloadTextFile(fileName, text, mime) {
+    try {
+      const blob = new Blob([String(text || '')], { type: mime || 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (err) {
+      toast('导出失败：' + String((err && err.message) || err));
+    }
+  }
+
+  function templateJson(t) {
+    return JSON.stringify(
+      {
+        formatVersion: 1,
+        id: t.id,
+        name: t.name,
+        description: t.description || '',
+        scene: t.scene || 'custom',
+        outputLanguage: t.outputLanguage || 'conversation',
+        prompt: t.prompt || '',
+      },
+      null,
+      2
+    );
+  }
+
+  function sampleTemplatePreviewText(tpl) {
+    const conv = activeConv();
+    const template = {
+      id: tpl.id || 'preview',
+      name: tpl.name || '预览模板',
+      prompt: String(tpl.prompt || ''),
+      outputLanguage: tpl.outputLanguage || 'conversation',
+      builtin: false,
+    };
+    const lang = resolvedMemoryPromptLang() === 'en' ? 'en-US' : 'zh-CN';
+    const locale = template.outputLanguage === 'zh' ? 'zh-CN' : template.outputLanguage === 'en' ? 'en-US' : lang;
+    if (conv && conv.messages && conv.messages.length) {
+      try {
+        const opts = {
+          scope: 'unlimited',
+          summaryTokens: 4096,
+          includeReference: true,
+          includeAttachmentsAndTools: true,
+          focus: '',
+          keepUserWords: false,
+        };
+        const plan = compressionPlanForConv(conv, opts);
+        const material = compressionMaterial(conv, plan, opts);
+        const background = compressionBackground(conv, opts);
+        return fillCompressionTemplate(template, {
+          content: material,
+          previous_summary: plan.previousSummary || '',
+          background,
+          focus: '',
+          target_tokens: 4096,
+          locale,
+          keepUserWords: false,
+        });
+      } catch (err) {
+        /* fall through to sample */
+      }
+    }
+    return fillCompressionTemplate(template, {
+      content: 'User: 你好\n\nAssistant: 你好！有什么可以帮你的？',
+      previous_summary: '',
+      background: '',
+      focus: '',
+      target_tokens: 4096,
+      locale,
+      keepUserWords: false,
+    });
+  }
+
+  function openTemplateEditor(opts) {
+    const o = opts || {};
+    const base = o.template || null;
+    const editing = {
+      id: (base && !o.copy && !base.builtin) ? base.id : '',
+      name: o.copy && base ? `${base.name} 副本` : base ? base.name : '',
+      outputLanguage: base ? base.outputLanguage || 'conversation' : 'conversation',
+      prompt: base ? base.prompt || '' : '',
+      scene: base ? base.scene || 'custom' : 'custom',
+    };
+    const title = o.isNew || !base ? '新建模板' : '编辑模板';
+    const wrap = openDialog(
+      `<div class="cmp-head"><div class="cmp-head-side"></div><h3>${esc(title)}</h3><button class="icon-btn" type="button" data-tpl-ed="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+        `<div class="cmp-body tpl-ed-body">` +
+        `<div class="tpl-ed-card">` +
+        `<label class="tpl-ed-label" for="tplEdName">名称</label>` +
+        `<input class="cmp-input" id="tplEdName" type="text" data-tpl-ed="name" placeholder="模板名称" value="${esc(editing.name)}" maxlength="60" />` +
+        `<div class="tpl-ed-lang-row"><span class="tpl-ed-label">输出语言</span>` +
+        `<select class="cmp-select" data-tpl-ed="lang">` +
+        Object.entries(SUMMARY_LANG_LABELS)
+          .map(([k, v]) => `<option value="${k}"${editing.outputLanguage === k ? ' selected' : ''}>${esc(v)}</option>`)
+          .join('') +
+        `</select></div>` +
+        `</div>` +
+        `<div class="tpl-ed-label tpl-ed-prompt-label">摘要提示词</div>` +
+        `<textarea class="cmp-textarea" data-tpl-ed="prompt" placeholder="写下你希望模型如何整理摘要…">${esc(editing.prompt)}</textarea>` +
+        `<div class="tpl-ed-hint">可以使用这些变量。如果提示词里没有加入历史内容，会自动附上：<br>` +
+        `<code>{content}</code> · <code>{previous_summary}</code> · <code>{background}</code> · <code>{focus}</code> · <code>{target_tokens}</code> · <code>{locale}</code></div>` +
+        `<button class="tpl-ed-preview-btn" type="button" data-tpl-ed="preview">${icon('file-text', 15)} 预览发送内容 · 不调用模型</button>` +
+        `</div>` +
+        `<div class="cmp-foot"><button class="btn-ghost cmp-foot-side" type="button" data-tpl-ed="close">取消</button><button class="cmp-start" type="button" data-tpl-ed="save">保存</button></div>`,
+      (wrap, close) => {
+        const dialog = wrap.querySelector('.dialog');
+        const sync = () => {
+          const nameEl = dialog.querySelector('[data-tpl-ed="name"]');
+          const promptEl = dialog.querySelector('[data-tpl-ed="prompt"]');
+          const langEl = dialog.querySelector('[data-tpl-ed="lang"]');
+          editing.name = nameEl ? nameEl.value : editing.name;
+          editing.prompt = promptEl ? promptEl.value : editing.prompt;
+          editing.outputLanguage = langEl ? langEl.value : editing.outputLanguage;
+        };
+        dialog.addEventListener('input', sync);
+        dialog.addEventListener('change', sync);
+        wrap.addEventListener('click', (e) => {
+          const btn = e.target.closest('[data-tpl-ed]');
+          if (!btn) return;
+          const act = btn.dataset.tplEd;
+          if (act === 'close') {
+            close();
+          } else if (act === 'preview') {
+            sync();
+            const tpl = {
+              id: 'preview',
+              name: editing.name || '未命名模板',
+              prompt: editing.prompt || '',
+              outputLanguage: editing.outputLanguage,
+              scene: 'custom',
+            };
+            openTextPreviewDialog('预览发送内容', sampleTemplatePreviewText(tpl), '以下是将要发送给压缩模型的完整提示词（不会调用模型）。');
+          } else if (act === 'save') {
+            sync();
+            const name = String(editing.name || '').trim();
+            const prompt = String(editing.prompt || '').trim();
+            if (!name) {
+              toast('请填写模板名称');
+              return;
+            }
+            if (!prompt) {
+              toast('请填写摘要提示词');
+              return;
+            }
+            const customs = normalizeCustomTemplates();
+            const now = Date.now();
+            let saved;
+            const existingIdx = editing.id ? customs.findIndex((x) => x.id === editing.id) : -1;
+            if (existingIdx >= 0) {
+              saved = Object.assign({}, customs[existingIdx], {
+                name,
+                prompt,
+                outputLanguage: editing.outputLanguage,
+                updatedAt: now,
+              });
+              customs[existingIdx] = saved;
+            } else {
+              saved = {
+                id: uid('tpl'),
+                name,
+                description: prompt.replace(/\s+/g, ' ').trim().slice(0, 80),
+                scene: editing.scene || 'custom',
+                ic: 'square-pen',
+                prompt,
+                outputLanguage: editing.outputLanguage,
+                builtin: false,
+                createdAt: now,
+                updatedAt: now,
+              };
+              customs.push(saved);
+            }
+            state.settings.summaryTemplates = customs;
+            saveSoon(100);
+            close();
+            if (o.onSave) o.onSave(saved);
+            toast('模板已保存');
+          }
+        });
+      },
+      'cmp-dialog tpled-dialog'
+    );
+    return wrap;
+  }
+
+  function openTemplateManager(opts) {
+    const o = opts || {};
+    const wrap = openDialog('', (wrap, close) => {
+      const tm = { query: '', selectedId: o.selectedId || compressionDefaults().templateId || 'general' };
+      let fileInput = null;
+      const render = () => {
+        const def = compressionDefaults();
+        const all = allSummaryTemplates();
+        const q = tm.query.trim().toLowerCase();
+        const list = q ? all.filter((t) => `${t.name} ${t.description || ''} ${t.prompt || ''}`.toLowerCase().includes(q)) : all;
+        const builtins = list.filter((t) => t.builtin);
+        const customs = list.filter((t) => !t.builtin);
+        const row = (t) =>
+          `<div class="tmpl-row${t.id === tm.selectedId ? ' selected' : ''}" data-tmpl-pick="${esc(t.id)}" role="button" tabindex="0">` +
+          `<span class="tmpl-ic">${icon(t.ic || (t.builtin ? 'message-circle' : 'square-pen'), 20)}</span>` +
+          `<span class="tmpl-main"><span class="tmpl-name-row"><span class="tmpl-name">${esc(t.name)}</span>` +
+          (t.id === tm.selectedId ? `<span class="tmpl-check">${icon('check', 15)}</span>` : '') +
+          (t.id === def.templateId ? `<span class="tmpl-badge">全局默认</span>` : '') +
+          (!t.builtin ? `<span class="tmpl-badge is-custom">自定义</span>` : '') +
+          `</span><span class="tmpl-desc">${esc(t.description || (t.prompt || '').replace(/\s+/g, ' ').slice(0, 60))}</span></span>` +
+          `<button class="icon-btn tmpl-more" type="button" data-tmpl-more="${esc(t.id)}" aria-label="模板操作" title="模板操作">${icon('more-horizontal', 17)}</button>` +
+          `</div>`;
+        wrap.querySelector('.dialog').innerHTML =
+          `<div class="cmp-head"><div class="cmp-head-side"></div><h3>模板</h3><button class="icon-btn" type="button" data-tmpl="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+          `<div class="cmp-body">` +
+          `<div class="tmpl-toolbar"><div class="tmpl-search">${icon('search', 16)}<input type="text" data-tmpl="search" placeholder="搜索模板" value="${esc(tm.query)}" autocomplete="off" spellcheck="false" /></div>` +
+          `<button class="icon-btn" type="button" data-tmpl="import" title="导入模板 JSON" aria-label="导入模板">${icon('upload', 18)}</button>` +
+          `<button class="icon-btn" type="button" data-tmpl="new" title="新建模板" aria-label="新建模板">${icon('plus', 19)}</button></div>` +
+          `<div class="tmpl-section-label">内置模板</div>` +
+          `<div class="tmpl-list">${builtins.map(row).join('') || '<div class="cmp-empty">没有匹配的内置模板</div>'}</div>` +
+          (customs.length || q ? `<div class="tmpl-section-label">自定义模板</div><div class="tmpl-list">${customs.map(row).join('') || '<div class="cmp-empty">没有匹配的自定义模板</div>'}</div>` : '') +
+          `</div>`;
+      };
+      const closePop = () => closePopovers();
+      const openMoreMenu = (anchor, t) => {
+        closePopovers();
+        const el = document.createElement('div');
+        el.className = 'popover tmpl-more-popover';
+        el.style.minWidth = '176px';
+        const def = compressionDefaults();
+        el.innerHTML =
+          `<button class="popover-item" type="button" data-tmpl-act="edit">${icon('square-pen', 15)}<span class="pi-label">编辑模板</span></button>` +
+          `<button class="popover-item" type="button" data-tmpl-act="copy">${icon('copy', 15)}<span class="pi-label">复制并修改</span></button>` +
+          `<button class="popover-item" type="button" data-tmpl-act="default">${icon('pin', 15)}<span class="pi-label">设为全局默认</span>${t.id === def.templateId ? icon('check', 15) : ''}</button>` +
+          `<button class="popover-item" type="button" data-tmpl-act="export">${icon('download', 15)}<span class="pi-label">导出 JSON</span></button>` +
+          `<button class="popover-item" type="button" data-tmpl-act="copyjson">${icon('clipboard', 15)}<span class="pi-label">复制 JSON</span></button>`;
+        document.body.appendChild(el);
+        positionPopover(el, anchor.getBoundingClientRect(), 'below');
+        el.querySelectorAll('[data-tmpl-act]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const act = btn.dataset.tmplAct;
+            closePopovers();
+            if (act === 'edit') {
+              openTemplateEditor({
+                template: t,
+                copy: !!t.builtin ? false : false,
+                onSave: (saved) => {
+                  if (o.onPick) o.onPick(templateById(saved.id));
+                  tm.selectedId = saved.id;
+                  render();
+                },
+              });
+              if (t.builtin) toast('内置模板不可直接修改，保存时会创建自定义副本');
+            } else if (act === 'copy') {
+              openTemplateEditor({
+                template: t,
+                copy: true,
+                isNew: true,
+                onSave: (saved) => {
+                  tm.selectedId = saved.id;
+                  render();
+                },
+              });
+            } else if (act === 'default') {
+              const d = compressionDefaults();
+              d.templateId = t.id;
+              state.settings.compressionDefaults = d;
+              saveSoon(100);
+              render();
+              toast(`已将「${t.name}」设为全局默认模板`);
+            } else if (act === 'export') {
+              downloadTextFile(`${t.name}.json`, templateJson(t));
+              toast('已导出模板 JSON');
+            } else if (act === 'copyjson') {
+              copyText(templateJson(t));
+              toast('已复制模板 JSON');
+            }
+          });
+        });
+      };
+      const importTemplates = async (file) => {
+        try {
+          const raw = await file.text();
+          const parsed = JSON.parse(raw);
+          const arr = Array.isArray(parsed) ? parsed : parsed && parsed.prompt ? [parsed] : parsed && Array.isArray(parsed.templates) ? parsed.templates : [];
+          const customs = normalizeCustomTemplates();
+          let added = 0;
+          for (const it of arr) {
+            if (!it || typeof it !== 'object') continue;
+            const name = String(it.name || '').trim();
+            const prompt = String(it.prompt || '').trim();
+            if (!name || !prompt) continue;
+            const now = Date.now();
+            customs.push({
+              id: uid('tpl'),
+              name: name.slice(0, 60),
+              description: String(it.description || prompt.replace(/\s+/g, ' ').slice(0, 80)).slice(0, 160),
+              scene: String(it.scene || 'custom'),
+              ic: String(it.ic || 'square-pen'),
+              prompt,
+              outputLanguage: ['conversation', 'zh', 'en'].includes(it.outputLanguage) ? it.outputLanguage : 'conversation',
+              builtin: false,
+              createdAt: now,
+              updatedAt: now,
+            });
+            added++;
+          }
+          state.settings.summaryTemplates = customs;
+          saveSoon(100);
+          render();
+          toast(added ? `已导入 ${added} 个模板` : '没有找到可导入的模板（需要包含 name 与 prompt）');
+        } catch (err) {
+          toast('导入失败：JSON 格式无效');
+        }
+      };
+      wrap.addEventListener('click', (e) => {
+        const moreBtn = e.target.closest('[data-tmpl-more]');
+        if (moreBtn) {
+          e.stopPropagation();
+          const t = allSummaryTemplates().find((x) => x.id === moreBtn.dataset.tmplMore);
+          if (t) openMoreMenu(moreBtn, t);
+          return;
+        }
+        const pickRow = e.target.closest('[data-tmpl-pick]');
+        if (pickRow) {
+          const t = allSummaryTemplates().find((x) => x.id === pickRow.dataset.tmplPick);
+          if (!t) return;
+          tm.selectedId = t.id;
+          if (o.onPick) {
+            o.onPick(t);
+            close();
+          } else {
+            const d = compressionDefaults();
+            d.templateId = t.id;
+            saveSoon(100);
+            render();
+          }
+          return;
+        }
+        const btn = e.target.closest('[data-tmpl]');
+        if (!btn) return;
+        const act = btn.dataset.tmpl;
+        if (act === 'close') close();
+        else if (act === 'new') {
+          openTemplateEditor({
+            isNew: true,
+            onSave: (saved) => {
+              tm.selectedId = saved.id;
+              render();
+            },
+          });
+        } else if (act === 'import') {
+          if (!fileInput) {
+            fileInput = document.createElement('input');
+            fileInput.type = 'file';
+            fileInput.accept = 'application/json,.json';
+            fileInput.style.display = 'none';
+            fileInput.addEventListener('change', () => {
+              const f = fileInput.files && fileInput.files[0];
+              if (f) importTemplates(f);
+              fileInput.value = '';
+            });
+            wrap.appendChild(fileInput);
+          }
+          fileInput.click();
+        }
+      });
+      wrap.addEventListener('input', (e) => {
+        const inp = e.target.closest('[data-tmpl="search"]');
+        if (!inp) return;
+        const pos = inp.selectionStart;
+        tm.query = inp.value;
+        render();
+        const next = wrap.querySelector('[data-tmpl="search"]');
+        if (next) {
+          next.focus();
+          try {
+            next.setSelectionRange(pos, pos);
+          } catch (err) {
+            /* ignore */
+          }
+        }
+      });
+      render();
+      const origClose = close;
+      wrap.addEventListener('mousedown', (e) => {
+        if (e.target === wrap) closePopovers();
+      });
+      void origClose;
+    }, 'cmp-dialog tmpl-dialog');
+    return wrap;
+  }
+
+  // -------------------------------------------------------------------------
+  // Custom compression dialog
+  // -------------------------------------------------------------------------
+
+  function openCompressionDialog(convId) {
+    const conv = state.conversations.find((c) => c.id === convId) || activeConv();
+    if (!conv) {
+      toast('请先打开一个话题');
+      return;
+    }
+    if (!Array.isArray(conv.messages) || !conv.messages.some((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error)) {
+      toast('当前话题还没有可压缩的消息');
+      return;
+    }
+    const d = compressionDefaults();
+    const cc = convCompression(conv);
+    const ui = {
+      scope: 'keepRecent',
+      method: cc.nativeEnabled ? 'native' : 'text',
+      templateId: d.templateId || 'general',
+      providerId: d.providerId || '',
+      modelId: d.modelId || '',
+      keepRecentUserTurns: cc.keepRecentUserTurns || d.keepRecentUserTurns || 3,
+      newConversation: false,
+      focus: '',
+      summaryTokens: cc.summaryTokens || d.summaryTokens || 4096,
+      includeAttachmentsAndTools: d.includeAttachmentsAndTools !== false,
+      keepUserWords: !!d.keepUserWords,
+      includeReference: d.includeReference !== false,
+      includeInstructionInjection: !!d.includeInstructionInjection,
+      replaceConsumedTools: !!d.replaceConsumedTools,
+      summaryInWorldBookScan: d.summaryInWorldBookScan !== false,
+      originalsOpen: false,
+      backgroundOpen: false,
+      busy: false,
+      progress: '',
+    };
+    const wrap = openDialog('', (wrap, close) => {
+      const val = (s) => esc(String(s == null ? '' : s));
+      const switchRow = (title, desc, on, key) =>
+        `<div class="cmp-toggle-row"><div class="cmp-toggle-main"><div class="cmp-toggle-title">${esc(title)}</div>${desc ? `<div class="cmp-toggle-desc">${esc(desc)}</div>` : ''}</div>${sw(on, `data-cmp-toggle="${key}"`)}</div>`;
+      const render = () => {
+        let plan = null;
+        try {
+          plan = compressionPlanForConv(conv, compOptionsFromUi(ui));
+        } catch (err) {
+          plan = null;
+        }
+        const count = plan ? plan.excludedIds.length : 0;
+        const template = templateById(ui.templateId);
+        let modelLabel = '选择模型';
+        try {
+          const mi = compressionModelFor(conv, ui);
+          modelLabel = mi.model;
+        } catch (err) {
+          modelLabel = '未配置模型';
+        }
+        const scopeDesc =
+          ui.scope === 'keepRecent'
+            ? `保留最近 ${ui.keepRecentUserTurns} 轮用户消息，压缩更早的内容`
+            : ui.scope === 'unlimited'
+              ? '压缩当前上下文里的全部历史消息'
+              : ui.scope === 'earlier'
+                ? '压缩较早的一半，保留较近原文'
+                : '压缩较近的一半，保留较早原文';
+        const nativeNote = ui.method === 'native' ? '<div class="cmp-inline-note">当前版本使用 Chat Completions 接口，暂未接入 OpenAI Responses API 的加密压缩；请选择「文本摘要」。</div>' : '';
+        wrap.querySelector('.dialog').innerHTML =
+          `<div class="cmp-head"><div class="cmp-head-side"></div><h3>自定义压缩</h3><button class="icon-btn" type="button" data-cmp="close" aria-label="关闭">${icon('x', 18)}</button></div>` +
+          `<div class="cmp-body">` +
+          `<div class="cmp-list">` +
+          `<button class="cmp-row" type="button" data-cmp="pick-scope"><span class="cmp-row-label">压缩范围</span><span class="cmp-row-val">${esc(COMPRESSION_SCOPE_LABELS[ui.scope] || '')} ${icon('chevron-right', 15)}</span></button>` +
+          `<div class="cmp-row-sub">${esc(scopeDesc)}</div>` +
+          (ui.scope === 'keepRecent'
+            ? `<div class="cmp-row-sub cmp-row-keep">保留最近 <input class="cmp-num" type="number" min="1" max="20" step="1" data-cmp-num="keepRecentUserTurns" value="${ui.keepRecentUserTurns}" /> 轮用户消息（含其后的回复与连续消息）</div>`
+            : '') +
+          `<button class="cmp-row" type="button" data-cmp="pick-method"><span class="cmp-row-label">压缩方式</span><span class="cmp-row-val">${esc(COMPRESSION_METHOD_LABELS[ui.method] || '')} ${icon('chevron-right', 15)}</span></button>` +
+          nativeNote +
+          `<button class="cmp-row" type="button" data-cmp="pick-template"><span class="cmp-row-label">摘要模板</span><span class="cmp-row-val">${esc(template.name)} ${icon('chevron-right', 15)}</span></button>` +
+          `<button class="cmp-row" type="button" data-cmp="pick-model"><span class="cmp-row-label">压缩模型</span><span class="cmp-row-val cmp-model-val">${esc(modelLabel)} ${icon('chevron-right', 15)}</span></button>` +
+          `<div class="cmp-row cmp-row-plain"><span class="cmp-row-label">在新对话中继续</span>${sw(!!ui.newConversation, 'data-cmp-toggle="newConversation"')}</div>` +
+          `</div>` +
+          `<div class="cmp-count">压缩 ${count} 条消息</div>` +
+          `<input class="cmp-input cmp-focus" type="text" data-cmp-focus placeholder="压缩重点（可选）" value="${val(ui.focus)}" maxlength="400" />` +
+          `<div class="cmp-section">` +
+          `<button class="cmp-section-head" type="button" data-cmp="toggle-originals"><span>原文与附件</span>${icon('chevron-down', 16)}</button>` +
+          (ui.originalsOpen
+            ? `<div class="cmp-section-body">` +
+              switchRow('附件文字与工具结果', '把消息中的图片说明、工具卡片摘要一并纳入压缩材料。', ui.includeAttachmentsAndTools, 'includeAttachmentsAndTools') +
+              switchRow('保留我的原话', '要求摘要尽量保留用户的原话与关键措辞；不会跳过你的消息。', ui.keepUserWords, 'keepUserWords') +
+              `</div>`
+            : '') +
+          `</div>` +
+          `<div class="cmp-section">` +
+          `<button class="cmp-section-head" type="button" data-cmp="toggle-background"><span>背景与工具</span>${icon('chevron-down', 16)}</button>` +
+          (ui.backgroundOpen
+            ? `<div class="cmp-section-body">` +
+              switchRow('参考系统提示、世界书与记忆', '把系统提示词、长期记忆与用户画像作为背景一起提供给压缩模型。', ui.includeReference, 'includeReference') +
+              switchRow('包含指令注入', 'WebUI 暂未提供指令注入内容；此开关会随设置保存。', ui.includeInstructionInjection, 'includeInstructionInjection') +
+              switchRow('已读工具结果转为引用', '压缩材料中把已读工具结果写成简短引用，减少重复 token。', ui.replaceConsumedTools, 'replaceConsumedTools') +
+              switchRow('用摘要匹配世界书关键词', 'WebUI 暂未接入世界书；此开关会随设置保存。', ui.summaryInWorldBookScan, 'summaryInWorldBookScan') +
+              `</div>`
+            : '') +
+          `</div>` +
+          (ui.busy ? `<div class="cmp-progress"><span class="mtool-spin"></span>${esc(ui.progress || '正在生成摘要…')}</div>` : '') +
+          `</div>` +
+          `<div class="cmp-foot">` +
+          `<button class="cmp-foot-btn" type="button" data-cmp="preview"${ui.busy ? ' disabled' : ''}>${icon('file-text', 16)} 本地预览</button>` +
+          `<button class="cmp-start" type="button" data-cmp="start"${ui.busy ? ' disabled' : ''}>${ui.busy ? '压缩中…' : '开始压缩'}</button>` +
+          `</div>`;
+      };
+      const rerender = () => {
+        if (!document.body.contains(wrap)) return;
+        render();
+      };
+      wrap.addEventListener('change', (e) => {
+        const num = e.target.closest('[data-cmp-num]');
+        if (num) {
+          ui.keepRecentUserTurns = Math.round(clampNumber(num.value, 3, 1, 20));
+          rerender();
+        }
+      });
+      wrap.addEventListener('input', (e) => {
+        const focus = e.target.closest('[data-cmp-focus]');
+        if (focus) ui.focus = focus.value;
+        const num = e.target.closest('[data-cmp-num]');
+        if (num) {
+          ui.keepRecentUserTurns = Math.round(clampNumber(num.value, 3, 1, 20));
+        }
+      });
+      wrap.addEventListener('click', (e) => {
+        const toggle = e.target.closest('[data-cmp-toggle]');
+        if (toggle) {
+          const k = toggle.dataset.cmpToggle;
+          if (k === 'newConversation') ui.newConversation = !ui.newConversation;
+          else if (k === 'includeAttachmentsAndTools') ui.includeAttachmentsAndTools = !ui.includeAttachmentsAndTools;
+          else if (k === 'keepUserWords') ui.keepUserWords = !ui.keepUserWords;
+          else if (k === 'includeReference') ui.includeReference = !ui.includeReference;
+          else if (k === 'includeInstructionInjection') ui.includeInstructionInjection = !ui.includeInstructionInjection;
+          else if (k === 'replaceConsumedTools') ui.replaceConsumedTools = !ui.replaceConsumedTools;
+          else if (k === 'summaryInWorldBookScan') ui.summaryInWorldBookScan = !ui.summaryInWorldBookScan;
+          rerender();
+          return;
+        }
+        const btn = e.target.closest('[data-cmp]');
+        if (!btn) return;
+        const act = btn.dataset.cmp;
+        if (act === 'close') {
+          close();
+        } else if (act === 'toggle-originals') {
+          ui.originalsOpen = !ui.originalsOpen;
+          rerender();
+        } else if (act === 'toggle-background') {
+          ui.backgroundOpen = !ui.backgroundOpen;
+          rerender();
+        } else if (act === 'pick-scope') {
+          const opts = [
+            { value: 'keepRecent', label: '保留最近原文', desc: `保留最近 ${ui.keepRecentUserTurns} 轮用户消息，压缩更早内容` },
+            { value: 'unlimited', label: '全部历史', desc: '压缩当前上下文里的全部历史消息' },
+            { value: 'earlier', label: '较早历史', desc: '压缩较早的一半，保留较近原文' },
+            { value: 'recent', label: '较近历史', desc: '压缩较近的一半，保留较早原文' },
+          ];
+          openChoicesDialog({
+            title: '压缩范围',
+            options: opts,
+            value: ui.scope,
+            onPick: (v) => {
+              ui.scope = v;
+              rerender();
+            },
+          });
+        } else if (act === 'pick-method') {
+          openChoicesDialog({
+            title: '压缩方式',
+            options: [
+              { value: 'text', label: '文本摘要', desc: '调用压缩模型生成可读摘要（可用于任何供应商）' },
+              { value: 'native', label: 'OpenAI 原生压缩', desc: '使用 /responses/compact 加密压缩（需 OpenAI Responses 接口）' },
+            ],
+            value: ui.method,
+            onPick: (v) => {
+              ui.method = v;
+              rerender();
+            },
+          });
+        } else if (act === 'pick-template') {
+          openTemplateManager({
+            selectedId: ui.templateId,
+            onPick: (t) => {
+              if (t) ui.templateId = t.id;
+              rerender();
+            },
+          });
+        } else if (act === 'pick-model') {
+          let cur = null;
+          try {
+            cur = compressionModelFor(conv, ui);
+          } catch (err) {
+            cur = null;
+          }
+          openModelMenu(btn, {
+            current: cur,
+            onPick: (pid, model) => {
+              ui.providerId = pid;
+              ui.modelId = model;
+              rerender();
+            },
+          });
+        } else if (act === 'preview') {
+          const opts = compOptionsFromUi(ui);
+          let built;
+          try {
+            built = buildCompressionPreview(conv, opts);
+          } catch (err) {
+            toast('预览失败：' + String((err && err.message) || err));
+            return;
+          }
+          const chunks = splitCompressionText(built.material, 24000).length;
+          const note = built.plan.excludedIds.length
+            ? `将压缩 ${built.plan.excludedIds.length} 条消息 · 模板「${built.template.name}」${chunks > 1 ? ` · 内容较长，开始压缩时会分 ${chunks} 次生成摘要` : ''}`
+            : '当前压缩范围没有可压缩的消息';
+          openTextPreviewDialog('本地预览', built.prompt, note);
+        } else if (act === 'start') {
+          if (ui.busy) return;
+          if (ui.method === 'native') {
+            toast('当前版本暂未接入 OpenAI 原生压缩（需 Responses API），请选择「文本摘要」');
+            return;
+          }
+          const opts = compOptionsFromUi(ui);
+          let built;
+          try {
+            built = buildCompressionPreview(conv, opts);
+          } catch (err) {
+            toast('压缩失败：' + String((err && err.message) || err));
+            return;
+          }
+          if (!built.plan.excludedIds.length) {
+            toast('没有符合条件的可压缩消息');
+            return;
+          }
+          if (!built.material.trim()) {
+            toast('选中的消息没有可压缩的文字内容');
+            return;
+          }
+          ui.busy = true;
+          ui.progress = '正在生成摘要…';
+          rerender();
+          (async () => {
+            try {
+              const out = await runCompressionNow(conv, opts, (i, n) => {
+                if (n > 1) {
+                  ui.progress = `正在压缩 ${i}/${n}…`;
+                  rerender();
+                }
+              });
+              rememberCompressionOptions(opts);
+              if (ui.newConversation) {
+                const nc = createContinuationConversation(conv, out, opts, out.plan);
+                close();
+                await saveNow();
+                selectConversation(nc.id);
+                renderSidebar();
+                renderTopbar();
+                renderChat();
+                updateComposer();
+                toast(`已压缩 ${out.plan.excludedIds.length} 条消息，并在新对话中继续`);
+              } else {
+                applyCompressionOp(conv, out.plan, out.summary, opts, out.template, out.modelInfo, { automatic: false });
+                close();
+                await saveNow();
+                renderSidebar();
+                renderTopbar();
+                renderChat();
+                updateComposer();
+                toast(`已压缩 ${out.plan.excludedIds.length} 条消息`);
+              }
+            } catch (err) {
+              ui.busy = false;
+              ui.progress = '';
+              rerender();
+              toast('压缩失败：' + String((err && err.message) || err));
+            }
+          })();
+        }
+      });
+      render();
+    }, 'cmp-dialog compress-dialog');
+    return wrap;
+  }
+
 
   // -------------------------------------------------------------------------
   // Settings modal
@@ -6123,6 +8154,13 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         else openSettings('defaults');
         break;
       }
+      case 'open-chat-menu':
+        e.stopPropagation();
+        openChatMenu(t);
+        break;
+      case 'ctx-undo-op':
+        undoContextOp(t.dataset.id || '');
+        break;
       case 'close-settings':
         closeSettings();
         break;
@@ -7247,11 +9285,16 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     normalizeMemoryStore();
     memCfg();
     webSearchCfg();
+    compressionDefaults();
+    normalizeCustomTemplates();
 
     for (const c of state.conversations) {
       if (!Array.isArray(c.messages)) c.messages = [];
       if (isDefaultTitle(c.title)) c.title = DEFAULT_TITLE;
       if (c.assistantId && !findAssistant(c.assistantId)) c.assistantId = '';
+      if (!Array.isArray(c.contextOps)) c.contextOps = [];
+      convCompression(c);
+      convImageContext(c);
     }
 
     if (state.settings.activeAssistantId && !findAssistant(state.settings.activeAssistantId)) {

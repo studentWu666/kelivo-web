@@ -14,6 +14,7 @@
  */
 import crypto from 'node:crypto';
 import { memoryToolDefinitions, isMemoryToolPlan } from './memory-tools.mjs';
+import { viewImageDefinition, VIEW_IMAGE_TOOL_NAME, VIEW_IMAGE_DESCRIPTION } from './image-tools.mjs';
 import {
   KELIVO_FETCH_TOOL_NAME,
   KELIVO_FETCH_DEFAULT_MAX_LENGTH,
@@ -233,7 +234,7 @@ export function planWebTools(provider, model, webTools) {
 export function isFunctionToolPlan(plan) {
   const fnSearch = !!plan.search && (plan.search.mode === 'local' || plan.search.backend === 'deepseek');
   const fnFetch = !!plan.fetch && (plan.fetch.mode === 'local' || plan.fetch.backend === 'deepseek');
-  return fnSearch || fnFetch || isMemoryToolPlan(plan);
+  return fnSearch || fnFetch || isMemoryToolPlan(plan) || !!plan.image;
 }
 
 export function needsSearchSystemPrompt(plan) {
@@ -259,6 +260,7 @@ export function openAiToolPlan(plan) {
     else if (f.native === 'openrouter') tools.push({ type: 'openrouter:web_fetch' });
   }
   if (isMemoryToolPlan(plan)) tools.push(...memoryToolDefinitions(plan.memory));
+  if (plan.image) tools.push(viewImageDefinition());
   return { tools, bodyExtra };
 }
 
@@ -292,6 +294,10 @@ export function anthropicToolPlan(plan) {
     for (const def of memoryToolDefinitions(plan.memory)) {
       tools.push({ name: def.function.name, description: def.function.description, input_schema: def.function.parameters });
     }
+  }
+  if (plan.image) {
+    const def = viewImageDefinition().function;
+    tools.push({ name: def.name, description: def.description, input_schema: def.parameters });
   }
   return { tools };
 }
@@ -338,6 +344,10 @@ export function geminiToolPlan(plan) {
     for (const def of memoryToolDefinitions(plan.memory)) {
       declarations.push({ name: def.function.name, description: def.function.description, parameters: def.function.parameters });
     }
+  }
+  if (plan.image) {
+    const def = viewImageDefinition().function;
+    declarations.push({ name: def.name, description: def.description, parameters: def.parameters });
   }
   if (declarations.length) tools.push({ function_declarations: declarations });
   return { tools };
