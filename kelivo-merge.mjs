@@ -674,6 +674,18 @@ export async function buildMergedKelivoBackupZip(store, dataDir) {
   }
 }
 
+const IMAGE_ID_RE = /^img_[a-f0-9]{8,32}\.(png|jpg|webp|gif)$/;
+const IMAGE_EXT_MIME = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+
+function imageMimeFromId(id) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(id || ''));
+  return m ? IMAGE_EXT_MIME[m[1].toLowerCase()] || '' : '';
+}
+
+function makeUploadEntryName(imageId) {
+  return `upload/kw-${imageId}`;
+}
+
 const ENTITY_LIST_KEYS = [
   'assistants_v1', 'provider_groups_v1', 'mcp_servers_v1', 'world_books_v1',
   'assistant_memories_v1', 'quick_phrases_v1', 'search_services_v1', 'tts_services_v1',
@@ -723,6 +735,7 @@ function projectDbMessageParts(parts) {
   const textParts = [];
   const reasonParts = [];
   const extraParts = [];
+  let hasImage = false;
   for (const pt of parts) {
     const kind = String(pt.kind || '');
     const payload = pt.payload == null ? '' : String(pt.payload);
@@ -731,6 +744,7 @@ function projectDbMessageParts(parts) {
     } else if (kind === 'reasoning') {
       if (payload) reasonParts.push(payload);
     } else if (kind === 'image') {
+      hasImage = true;
       extraParts.push('![图片]');
     } else if (kind === 'file') {
       let n = '';
@@ -747,8 +761,12 @@ function projectDbMessageParts(parts) {
   const content = textParts.join('');
   const reasoning = reasonParts.join('\n').trim();
   return {
+    // Text-only projection: WebUI messages with hydrated images keep content
+    // without the legacy `![图片]` placeholder, so compare against this.
+    textContent: content,
     content: !content.trim() && extraParts.length ? extraParts.join('\n') : content,
     reasoning,
+    hasImage,
   };
 }
 
@@ -821,6 +839,35 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
     const ctx = {
       providerIds: new Set(providersIn.map((p) => String(p.id).trim())),
     };
+
+    // WebUI-sent images live in data/uploads/<id>; load the bytes once so new
+    // messages can be exported as original Kelivo `image` parts (upload/ files
+    // + asset_rows / message_asset_rows).
+    const uploadDir = path.join(dataDir, 'uploads');
+    const imageCache = new Map(); // imageId -> { bytes, mime }
+    for (const conv of conversationsIn) {
+      const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+      for (const m of msgs) {
+        if (!m || typeof m !== 'object' || !Array.isArray(m.images)) continue;
+        for (const img of m.images) {
+          const id = img && typeof img === 'object' ? String(img.id || '') : '';
+          if (!IMAGE_ID_RE.test(id) || imageCache.has(id)) continue;
+          try {
+            const bytes = await fsp.readFile(path.join(uploadDir, id));
+            if (!bytes.length) continue;
+            imageCache.set(id, {
+              bytes,
+              mime: /^image\/(png|jpeg|webp|gif)$/.test(String(img.mime || '')) ? String(img.mime) : imageMimeFromId(id),
+            });
+          } catch {
+            /* image file missing: skip it */
+          }
+        }
+      }
+    }
+    // New upload files to append to the exported archive (entry name -> bytes).
+    const pendingUploads = new Map();
+    const usedImageAssets = new Set();
 
     db.exec('PRAGMA foreign_keys = ON;');
     db.exec('BEGIN IMMEDIATE;');
@@ -1074,6 +1121,12 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
     const insPart = db.prepare(
       'INSERT INTO message_part_rows (conversation_id, revision_id, ordinal, kind, payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
+    const insAsset = db.prepare(
+      'INSERT OR IGNORE INTO asset_rows (id, content_hash, path, byte_size, width, height, thumbnail_path, created_at, last_referenced_at, extras_json) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, \'{}\')'
+    );
+    const insMsgAsset = db.prepare(
+      'INSERT OR IGNORE INTO message_asset_rows (conversation_id, revision_id, asset_id, kind) VALUES (?, ?, ?, ?)'
+    );
     const updMsgMeta = db.prepare(
       'UPDATE message_rows SET timestamp = ?, model_id = ?, provider_id = ?, total_tokens = ?, reasoning_start_at = ?, reasoning_finished_at = ?, prompt_tokens = ?, completion_tokens = ?, updated_at = ? WHERE id = ?'
     );
@@ -1105,6 +1158,21 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
       return dp === tok.p && dc === tok.c;
     }
 
+    // Registers the image bytes as a Kelivo upload entry + asset row and
+    // returns the payload for its `image` message part.
+    function registerImagePart(cid, mid, imageId, ts) {
+      const info = imageCache.get(imageId);
+      const bytes = info.bytes;
+      const sha = sha256(bytes);
+      const entryName = makeUploadEntryName(imageId);
+      const uri = `kelivo-file:///upload/${entryName.slice('upload/'.length)}`;
+      insAsset.run(`asset_${sha}`, sha, uri, bytes.length, ts, ts);
+      insMsgAsset.run(cid, mid, `asset_${sha}`, 'image');
+      usedImageAssets.add(sha);
+      if (!entryMap.has(entryName) && !pendingUploads.has(entryName)) pendingUploads.set(entryName, bytes);
+      return { kind: 'image', payload: JSON.stringify({ uri, mime: info.mime }) };
+    }
+
     function buildNewMessageRow(cid, m, order) {
       const role = m.role === 'assistant' ? 'assistant' : 'user';
       const content = String(m.content || '');
@@ -1127,6 +1195,13 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
         do { groupId = `grp_${randomHex(12)}`; } while (usedGroupIds.has(groupId));
         usedGroupIds.add(groupId);
       }
+      const imageIds = [];
+      if (!isAsst && Array.isArray(m.images)) {
+        for (const img of m.images) {
+          const id = img && typeof img === 'object' ? String(img.id || '') : '';
+          if (IMAGE_ID_RE.test(id) && imageCache.has(id) && !imageIds.includes(id)) imageIds.push(id);
+        }
+      }
       insMsg.run(
         String(m.id), cid, role, ts,
         isAsst ? model : model, provider,
@@ -1138,9 +1213,12 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
       const parts = [];
       if (isAsst && reasoning) parts.push({ kind: 'reasoning', payload: reasoning });
       if (content) parts.push({ kind: 'text', payload: content });
-      // WebUI-native image attachments are not exported into Kelivo's asset
-      // tables yet; give image-only turns a placeholder so the row keeps a part.
-      if (!isAsst && !content && Array.isArray(m.images) && m.images.length) parts.push({ kind: 'text', payload: '[图片]' });
+      // Original Kelivo keeps user image parts after the text part.
+      if (!isAsst && imageIds.length) {
+        for (const id of imageIds) parts.push(registerImagePart(cid, String(m.id), id, ts));
+      }
+      // Unreadable / missing image bytes: keep a placeholder so the turn is not lost.
+      if (!isAsst && !content && !imageIds.length && Array.isArray(m.images) && m.images.length) parts.push({ kind: 'text', payload: '[图片]' });
       if (isAsst) parts.push({ kind: 'assistant_round_end', payload: 'null' });
       parts.forEach((p, i) => insPart.run(cid, String(m.id), i, p.kind, p.payload, ts, ts));
     }
@@ -1209,7 +1287,8 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
         seenMsgIds.add(mid);
         const content = String(m.content || '');
         const reasoning = String(m.reasoning || '');
-        if (!content && !reasoning) continue;
+        const hasImages = Array.isArray(m.images) && m.images.length > 0;
+        if (!content && !reasoning && !hasImages) continue;
         storeMsgs.push({ ...m, id: mid, role, content, reasoning });
       }
 
@@ -1244,7 +1323,9 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
         }
         const parts = selParts.all(m.id);
         const proj = projectDbMessageParts(parts);
-        const contentChanged = m.content !== proj.content || m.reasoning !== proj.reasoning;
+        const storeHasImages = !Array.isArray(m.images) ? false : m.images.length > 0;
+        const expectedContent = storeHasImages ? proj.textContent : proj.content;
+        const contentChanged = m.content !== expectedContent || m.reasoning !== proj.reasoning;
         const createdMs = Number(m.createdAt);
         const desiredTs = Number.isFinite(createdMs) && createdMs > 0 ? msToKelivoUs(createdMs) : Number(dbm.timestamp);
         const tsChanged = Number.isFinite(createdMs) && createdMs > 0 && Math.abs(kelivoUsToMs(dbm.timestamp) - createdMs) > 2;
@@ -1299,7 +1380,7 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
         const id = String(dbm.id);
         if (storeMsgIds.has(id)) continue;
         const proj = projectDbMessageParts(selParts.all(id));
-        if (proj.content || proj.reasoning) {
+        if (proj.content || proj.reasoning || proj.hasImage) {
           deleteMessageRow(id);
           convMsgsChanged = true;
           removedInConv = true;
@@ -1487,7 +1568,7 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
     const newDbBuf = await fsp.readFile(dbFile);
     const settingsBuf = Buffer.from(JSON.stringify(sourceSettings), 'utf8');
 
-    const includeFiles = otherEntries.length > 0 || (sourceManifest && sourceManifest.includeFiles === true);
+    const includeFiles = otherEntries.length > 0 || pendingUploads.size > 0 || (sourceManifest && sourceManifest.includeFiles === true);
     const srcScope = sourceManifest && sourceManifest.scope && typeof sourceManifest.scope === 'object'
       ? { ...sourceManifest.scope }
       : {
@@ -1523,6 +1604,10 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
       const data = extractZipEntry(sourceBuf, e);
       outEntries.push({ name: e.name, data });
       manifestEntries[e.name] = { bytes: data.length, sha256: sha256(data) };
+    }
+    for (const [name, data] of pendingUploads) {
+      outEntries.push({ name, data });
+      manifestEntries[name] = { bytes: data.length, sha256: sha256(data) };
     }
 
     const businessEntityRowIds = buildEntityRowIdsFromSettings(
@@ -1570,6 +1655,7 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
       stats: {
         conversations: Number(convCount) || 0,
         messages: Number(msgCount) || 0,
+        images: usedImageAssets.size,
         providers: finalProviders.filter((f) => f.payload).length,
         assistants: finalAssistantPayloads.length,
         memories: finalMemoryPayloads.length,

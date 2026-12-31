@@ -185,6 +185,16 @@ async function readUploadImage(id) {
   }
 }
 
+async function readUploadImageBytes(id) {
+  if (!IMAGE_ID_RE.test(String(id || ''))) return null;
+  try {
+    const buf = await fsp.readFile(path.join(UPLOAD_DIR, id));
+    return buf.length ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
 function trimBase(base) {
   return String(base || '').trim().replace(/\/+$/, '');
 }
@@ -1605,6 +1615,58 @@ async function convertKelivoZipToStore(buf) {
   if (!dbEntry) throw new Error('这个压缩包不是 Kelivo 备份：缺少 database/kelivo.db');
   const dbBuf = extractZipEntry(buf, dbEntry);
 
+  // User-sent images are stored as `upload/<file>` entries + `image` message
+  // parts. Import them into data/uploads/ so the WebUI can display and resend
+  // them, and attach the resulting metadata as message.images[].
+  const entryByName = new Map(entries.map((e) => [e.name, e]));
+  const importedImages = new Map(); // zip entry name -> image meta | null
+  const MAX_IMPORTED_IMAGE_BYTES = 25 * 1024 * 1024;
+  let importedImageCount = 0;
+  async function importImagePart(uri, mimeHint) {
+    const raw = String(uri || '');
+    const m = /^kelivo-file:\/\/\/(.+)$/.exec(raw);
+    if (!m) return null;
+    const rel = m[1].replace(/^\.?\//, '');
+    let decoded = rel;
+    try { decoded = decodeURIComponent(rel); } catch { /* keep raw */ }
+    let entry = null;
+    for (const cand of [rel, decoded]) {
+      if (!cand.startsWith('upload/') || cand.includes('..') || cand.includes('\\')) continue;
+      const e = entryByName.get(cand);
+      if (e) { entry = e; break; }
+    }
+    if (!entry) return null;
+    const key = entry.name;
+    if (importedImages.has(key)) return importedImages.get(key);
+    importedImages.set(key, null); // break potential cycles
+    let meta = null;
+    try {
+      const bytes = extractZipEntry(buf, entry);
+      if (bytes.length && bytes.length <= MAX_IMPORTED_IMAGE_BYTES) {
+        const extMatch = /\.([A-Za-z0-9]+)$/.exec(key);
+        const extRaw = extMatch ? extMatch[1].toLowerCase() : '';
+        const ext = extRaw === 'jpeg' ? 'jpg' : extRaw;
+        let mime = IMAGE_EXT_MIME[ext] || '';
+        const hint = String(mimeHint || '').toLowerCase();
+        if (!mime && (hint === 'image/png' || hint === 'image/jpeg' || hint === 'image/webp' || hint === 'image/gif')) mime = hint;
+        if (mime && IMAGE_MIME_EXT[mime]) {
+          const id = `img_${crypto.randomBytes(8).toString('hex')}.${IMAGE_MIME_EXT[mime]}`;
+          await fsp.mkdir(UPLOAD_DIR, { recursive: true });
+          await fsp.writeFile(path.join(UPLOAD_DIR, id), bytes, { flag: 'wx' });
+          const baseName = key.slice('upload/'.length);
+          let displayName = baseName;
+          try { displayName = decodeURIComponent(baseName); } catch { /* keep raw */ }
+          meta = { id, mime, name: displayName || id, width: 0, height: 0, size: bytes.length };
+          importedImageCount++;
+        }
+      }
+    } catch {
+      meta = null;
+    }
+    importedImages.set(key, meta);
+    return meta;
+  }
+
   let DatabaseSync;
   try {
     ({ DatabaseSync } = await import(SQLITE_MODULE));
@@ -1749,6 +1811,7 @@ async function convertKelivoZipToStore(buf) {
         const textParts = [];
         const reasonParts = [];
         const extraParts = [];
+        const images = [];
         if (partStmt) {
           for (const pt of partStmt.all(mr.id)) {
             const kind = String(pt.kind || '');
@@ -1758,7 +1821,17 @@ async function convertKelivoZipToStore(buf) {
             } else if (kind === 'reasoning') {
               if (payload) reasonParts.push(payload);
             } else if (kind === 'image') {
-              extraParts.push('![图片]');
+              let parsed = null;
+              try { parsed = JSON.parse(payload); } catch { parsed = null; }
+              let meta = null;
+              if (parsed && typeof parsed === 'object') {
+                meta = await importImagePart(parsed.uri || '', parsed.mime || '');
+              }
+              if (meta) {
+                if (!images.some((x) => x.id === meta.id)) images.push(meta);
+              } else {
+                extraParts.push('![图片]');
+              }
             } else if (kind === 'file') {
               let n = '';
               try { n = JSON.parse(payload).name || ''; } catch { /* ignore */ }
@@ -1774,9 +1847,12 @@ async function convertKelivoZipToStore(buf) {
         }
         let content = textParts.join('');
         const reasoning = reasonParts.join('\n').trim();
+        // extraParts only holds placeholders for image parts that could not be
+        // hydrated (missing / unsupported upload entry).
         if (!content.trim() && extraParts.length) content = extraParts.join('\n');
-        if (!content && !reasoning) continue;
+        if (!content && !reasoning && !images.length) continue;
         const msg = { id: String(mr.id), role, content, createdAt: kelivoUsToMs(mr.timestamp) };
+        if (images.length) msg.images = images;
         if (mr.model_id) msg.model = String(mr.model_id);
         if (mr.provider_id) msg.providerId = String(mr.provider_id);
         if (reasoning) {
@@ -1914,6 +1990,7 @@ async function convertKelivoZipToStore(buf) {
     const stats = {
       conversations: conversations.length,
       messages: messageCount,
+      images: importedImageCount,
       providers: providers.length,
       assistants: assistants.length,
       memories: memoryEntries.length,
@@ -2222,6 +2299,11 @@ async function buildKelivoBackupZip(store) {
   const convRows = [];
   const msgRows = [];
   const partRows = [];
+  const uploadEntries = new Map(); // upload file name -> Buffer
+  const assetRowMap = new Map(); // asset id -> row
+  const msgAssetRows = []; // message_asset_rows
+  const imageBytesCache = new Map(); // image id -> Buffer | null
+  let imageRefCount = 0;
   const usedConvIds = new Set();
   const usedMsgIds = new Set();
   const usedGroupIds = new Set();
@@ -2236,12 +2318,31 @@ async function buildKelivoBackupZip(store) {
     for (const m of validMsgs) {
       const content = String(m.content || '');
       const reasoning = String(m.reasoning || '');
-      if (!content && !reasoning) continue;
+      const isAsst = m.role === 'assistant';
+      const msgImages = [];
+      if (!isAsst && Array.isArray(m.images)) {
+        for (const img of m.images) {
+          if (!img || typeof img !== 'object') continue;
+          const id = String(img.id || '');
+          if (!IMAGE_ID_RE.test(id)) continue;
+          let bytes = imageBytesCache.get(id);
+          if (bytes === undefined) {
+            bytes = await readUploadImageBytes(id);
+            imageBytesCache.set(id, bytes || null);
+          }
+          if (!bytes) continue;
+          const mime = /^image\/(png|jpeg|webp|gif)$/.test(String(img.mime || ''))
+            ? String(img.mime)
+            : imageMimeFromId(id);
+          msgImages.push({ id, bytes, mime, fileName: `kw-${id}` });
+        }
+      }
+      const hasImageRefs = !isAsst && Array.isArray(m.images) && m.images.length > 0;
+      if (!content && !reasoning && !msgImages.length && !hasImageRefs) continue;
       let mid = String(m.id || '');
       if (!mid || usedMsgIds.has(mid)) mid = kelivoRandomId('msg_', 12);
       usedMsgIds.add(mid);
       const ts = msToKelivoUs(m.createdAt || c.createdAt || nowMs);
-      const isAsst = m.role === 'assistant';
       const pid = isAsst && m.providerId && providerKeys.has(String(m.providerId)) ? providerKeys.get(String(m.providerId)) : null;
       const model = isAsst && pid && m.model ? String(m.model) : null;
       const usage = m.usage && typeof m.usage === 'object' ? m.usage : null;
@@ -2279,11 +2380,33 @@ async function buildKelivoBackupZip(store) {
       if (content) {
         partRows.push({ conversation_id: cid, revision_id: mid, ordinal: ordinal++, kind: 'text', payload: content, created_at: ts, updated_at: ts });
       }
+      // Original Kelivo stores user image parts after the text part and keeps
+      // the actual file under upload/ in the archive.
+      for (const im of msgImages) {
+        const uri = `kelivo-file:///upload/${im.fileName}`;
+        partRows.push({
+          conversation_id: cid, revision_id: mid, ordinal: ordinal++,
+          kind: 'image', payload: JSON.stringify({ uri, mime: im.mime }), created_at: ts, updated_at: ts,
+        });
+        const sha = kelivoSha256(im.bytes);
+        const assetId = `asset_${sha}`;
+        if (!assetRowMap.has(assetId)) {
+          assetRowMap.set(assetId, {
+            id: assetId, content_hash: sha, path: uri, byte_size: im.bytes.length,
+            created_at: ts, last_referenced_at: ts,
+          });
+        }
+        msgAssetRows.push({ conversation_id: cid, revision_id: mid, asset_id: assetId, kind: 'image' });
+        if (!uploadEntries.has(im.fileName)) uploadEntries.set(im.fileName, im.bytes);
+        imageRefCount++;
+      }
+      // Image bytes unavailable: keep a placeholder so image-only turns survive.
+      if (!isAsst && !content && !msgImages.length && hasImageRefs) {
+        partRows.push({ conversation_id: cid, revision_id: mid, ordinal: ordinal++, kind: 'text', payload: '[图片]', created_at: ts, updated_at: ts });
+      }
       if (isAsst) {
         partRows.push({ conversation_id: cid, revision_id: mid, ordinal: ordinal++, kind: 'assistant_round_end', payload: 'null', created_at: ts, updated_at: ts });
       }
-      if (!ordinal) continue;
-      if (!isAsst && !content) continue;
     }
     if (!msgRows.some((r) => r.conversation_id === cid)) {
       // Keep empty conversations? The original app stores conversations with zero messages fine.
@@ -2390,6 +2513,16 @@ async function buildKelivoBackupZip(store) {
     );
     for (const p of partRows) insPart.run(p.conversation_id, p.revision_id, p.ordinal, p.kind, p.payload, p.created_at, p.updated_at);
 
+    // Image assets referenced by message parts (same layout as original Kelivo)
+    const insAsset = db.prepare(
+      'INSERT OR IGNORE INTO asset_rows (id, content_hash, path, byte_size, width, height, thumbnail_path, created_at, last_referenced_at, extras_json) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, \'{}\')'
+    );
+    for (const a of assetRowMap.values()) insAsset.run(a.id, a.content_hash, a.path, a.byte_size, a.created_at, a.last_referenced_at);
+    const insMsgAsset = db.prepare(
+      'INSERT OR IGNORE INTO message_asset_rows (conversation_id, revision_id, asset_id, kind) VALUES (?, ?, ?, ?)'
+    );
+    for (const ma of msgAssetRows) insMsgAsset.run(ma.conversation_id, ma.revision_id, ma.asset_id, ma.kind);
+
     // Memory entries
     const insMem = db.prepare(
       'INSERT INTO memory_entry_rows (id, sort_order, scope, assistant_id, type, status, content, content_normalized, entry_created_at, entry_updated_at, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -2417,6 +2550,7 @@ async function buildKelivoBackupZip(store) {
     const settingsBuf = Buffer.from(JSON.stringify(settingsJson), 'utf8');
     const conversationCount = convRows.length;
     const messageCount = msgRows.length;
+    const includeFiles = uploadEntries.size > 0;
     const shaSettings = kelivoSha256(settingsBuf);
     const shaDb = kelivoSha256(dbBuf);
     const manifest = {
@@ -2427,7 +2561,7 @@ async function buildKelivoBackupZip(store) {
       createdAtUtc: new Date().toISOString(),
       appVersion: '1.3.11+2096',
       includeChats: true,
-      includeFiles: false,
+      includeFiles,
       secretsIncluded: true,
       businessEntityRowIds: {
         assistants_v1: assistantPayloads.map((a) => a.id),
@@ -2447,7 +2581,7 @@ async function buildKelivoBackupZip(store) {
       },
       scope: {
         chats: true,
-        files: false,
+        files: includeFiles,
         creations: false,
         assistants: true,
         providers: true,
@@ -2475,12 +2609,18 @@ async function buildKelivoBackupZip(store) {
         'database/kelivo.db': { bytes: dbBuf.length, sha256: shaDb },
       },
     };
-    const manifestBuf = Buffer.from(JSON.stringify(manifest), 'utf8');
-    const zip = makeZip([
+    const zipEntries = [
       { name: 'settings.json', data: settingsBuf },
       { name: 'database/kelivo.db', data: dbBuf },
-      { name: 'manifest.json', data: manifestBuf },
-    ]);
+    ];
+    for (const [fileName, data] of uploadEntries) {
+      const entryName = `upload/${fileName}`;
+      zipEntries.push({ name: entryName, data });
+      manifest.entries[entryName] = { bytes: data.length, sha256: kelivoSha256(data) };
+    }
+    const manifestBuf = Buffer.from(JSON.stringify(manifest), 'utf8');
+    zipEntries.push({ name: 'manifest.json', data: manifestBuf });
+    const zip = makeZip(zipEntries);
     const stampDate = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
     const stamp = `${stampDate.getFullYear()}-${p2(stampDate.getMonth() + 1)}-${p2(stampDate.getDate())}T${p2(stampDate.getHours())}-${p2(stampDate.getMinutes())}-${p2(stampDate.getSeconds())}.${String(stampDate.getMilliseconds()).padStart(3, '0')}000`;
@@ -2490,6 +2630,7 @@ async function buildKelivoBackupZip(store) {
       stats: {
         conversations: convRows.length,
         messages: messageCount,
+        images: imageRefCount,
         providers: providerOrder.length,
         assistants: assistantPayloads.length,
         memories: memPayloads.length,

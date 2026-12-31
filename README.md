@@ -125,8 +125,9 @@ server {
 - 图片上传后保存在本地 `data/uploads/`（云端版存到平台存储：Cloudflare KV 的 `img:<id>` / EdgeOne Blob 的 `img/<id>`），消息里只记录 `{ id, mime, name, width, height, size }` 元数据；后续轮次由服务端按 id 重新读取并内联为 base64，前端无需重复上传
 - 按协议转换为各自的多模态格式：OpenAI 兼容 `content: [{type:'text'}, {type:'image_url', image_url:{url:'data:...'}}]`；Anthropic `{type:'image', source:{type:'base64', media_type, data}}` + 文本块；Gemini `inlineData: { mimeType, data }` + 文本 part；纯文字消息保持原来的字符串格式不变
 - 聊天里显示图片缩略图（点击查看大图，Esc 关闭），刷新后仍可查看；纯图片消息可不带文字发送；上下文用量估算会计入图片的粗略 token（面积 / 750，单张 120–1600）
-- 仅对支持视觉（多模态）的模型有效：DeepSeek 对话 / 推理等纯文本模型发送图片会由上游返回报错提示；Web Search / Web Fetch 的工具循环同样会携带历史图片
-- 图片只保存在 WebUI 自己的数据里，不包含在导出的 Kelivo ZIP 备份中（纯图片消息导出时写入占位文本 `[图片]`）
+- 需要模型本身支持视觉（多模态）：现在 DeepSeek、OpenAI、Claude、Gemini 等都有支持看图（或可切换为支持视觉推理）的模型 / 接口，请按所选模型是否接受图片来判断；若模型不支持，由上游返回报错提示（Web Search / Web Fetch 的工具循环同样会携带历史图片）
+- **图片会写入 Kelivo ZIP 备份**：导出时图片以原版 Kelivo 的格式保存为 `upload/kw-<图片id>` 文件，并在数据库中写入 `image` 消息分段、`asset_rows` 与 `message_asset_rows`（同时收录进 `manifest.json` 的 `entries`，`scope.files` / `includeFiles` 置为 `true`），原版 Kelivo 可以正常恢复带图消息；导入含图片的 Kelivo ZIP 时，`upload/` 里的图片会自动还原到本地 `data/uploads/` 并挂回对应消息（纯图片消息不再显示占位文本）；无原版归档时的投影导出同样会打包 WebUI 发送的图片
+- 合并导出会保留原版归档里已有的图片与附件，只把 WebUI 新增消息中的图片以新文件追加；图片字节缺失的旧消息回退为 `[图片]` 占位文本。云端版仍不支持 ZIP 备份（见云端说明）
 
 **外观与设置**
 - 浅色 / 深色 / 跟随系统，配色取自 Kelivo 默认的 Material 3 主题
@@ -165,12 +166,12 @@ server {
 **数据**
 - 全部保存在本机 `data/store.json`（设置、供应商、助手、话题、记忆、用户画像）
 - 无账号、无遥测；除了你配置的模型提供商，不会访问任何外部服务
-- 设置 → 数据备份：可导出与原版 Kelivo 相同格式的备份（ZIP：`manifest.json` + `settings.json` + `database/kelivo.db`，记忆与用户画像也在其中），原版 Kelivo 可直接恢复；也可从本机文件恢复（支持原版 Kelivo `.zip` 与旧 JSON 备份）
+- 设置 → 数据备份：可导出与原版 Kelivo 相同格式的备份（ZIP：`manifest.json` + `settings.json` + `database/kelivo.db` + 聊天图片 `upload/`，记忆与用户画像也在其中），原版 Kelivo 可直接恢复；也可从本机文件恢复（支持原版 Kelivo `.zip` 与旧 JSON 备份，ZIP 中的聊天图片会还原到 `data/uploads/` 并重新挂回消息）
 - **WebDAV 备份恢复**：在同一个页面填写服务器地址、用户名与密码后，可以「测试连接」「立即备份」（上传 `kelivo_backup_<时间>.zip`，原版 Kelivo 可直接恢复）、查看云端备份列表并一键恢复。备份通过服务端转发，不受浏览器 CORS 限制
   - 云端列表会同时识别本 WebUI 的 `.json` 旧备份和原版 Kelivo 客户端的 `.zip` 备份（文件名形如 `kelivo_backup_<时间>.zip`）
   - 原版 Kelivo 的 ZIP 备份可直接「恢复」导入：解析其中的 `database/kelivo.db`，把对话、消息（含深度思考内容）、供应商、助手、记忆条目与用户画像迁移到 WebUI；加密 `.kbackup` 备份会显示为不可恢复（需先在原版 Kelivo 中解密）
   - **导入原版 ZIP 后会在 `data/kelivo-source.zip` 保留原始归档，导出时以它为底做差异合并**（见 `kelivo-merge.mjs`）：只把 WebUI 里实际改过的供应商 / 助手 / 话题 / 消息 / 记忆 / 画像写回原版数据库与 `settings.json`，附件（`upload/`、`images/`、`skills/` 等）、tool_call / 图片 / 文件消息分段、message_prompt_rows、extension_entity_rows、技能 / MCP / 世界书等原版专属载荷逐字节保留，所以导出包大小与原版备份一致，且原版 Kelivo 能直接恢复
-  - 没导入过原版 ZIP 时退回「投影导出」：按原版 schema v9 从零生成数据库（不含附件）；两套导出都会写入原版校验器认可的字段类型与 `businessEntityRowIds`，仅 WebUI 自有的记忆偏好不会写进原版设置
+  - 没导入过原版 ZIP 时退回「投影导出」：按原版 schema v9 从零生成数据库（不含原版附件，但 WebUI 发送的聊天图片会一并写入 `upload/`、`image` 分段与 `asset_rows` / `message_asset_rows`）；两套导出都会写入原版校验器认可的字段类型与 `businessEntityRowIds`，仅 WebUI 自有的记忆偏好不会写进原版设置
   - 导入 Kelivo ZIP 与导出 Kelivo 备份都依赖 Node.js 22.5+ 内置的 `node:sqlite`；更旧的 Node 版本会给出明确提示
   - 恢复前会自动把当前数据存到 `data/auto-backups/before-restore-时间.json`（保留最近 10 份）
   - 若数据目录里存在 `data/webdav.json`（格式 `{"url":"…","username":"…","password":"…"}`），首次打开备份页会自动预填这份配置；也可以直接在界面里修改并保存
@@ -228,8 +229,8 @@ kelivo-web/
 | `/api/uploads` | POST | 上传聊天图片（PNG / JPEG / WebP / GIF，单张 ≤ 5 MB），返回 `{ ok, image: { id, mime, name, width, height, size } }` |
 | `/api/uploads/:id` | GET | 读取已上传的聊天图片（`message.images[].id` 引用；本地读 `data/uploads/`，云端读 KV / Blob） |
 | `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`error`、`done`）；启用 Web Search / Web Fetch 时自动处理 function calling 工具循环 |
-| `/api/backup/export-kelivo` | POST | 按原版 Kelivo 备份格式（ZIP，含 `database/kelivo.db`）导出当前数据 |
-| `/api/backup/import-kelivo` | POST | 上传原版 Kelivo ZIP 备份并转换为本地数据（含记忆与用户画像），同时保留原始 ZIP 供合并导出 |
+| `/api/backup/export-kelivo` | POST | 按原版 Kelivo 备份格式（ZIP，含 `database/kelivo.db`、聊天图片 `upload/`、`image` 消息分段与 `asset_rows`）导出当前数据 |
+| `/api/backup/import-kelivo` | POST | 上传原版 Kelivo ZIP 备份并转换为本地数据（含记忆、用户画像与聊天图片），同时保留原始 ZIP 供合并导出 |
 | `/api/backup/drop-source` | POST | 丢弃 `kelivo-source.zip`（从旧 JSON 备份恢复时调用，之后导出退回投影导出） |
 | `/api/webdav/test` | POST | 测试 WebDAV 目录是否可访问 |
 | `/api/webdav/list` | POST | 列出 WebDAV 目录下的备份（`PROPFIND Depth: 1`） |

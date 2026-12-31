@@ -4682,7 +4682,7 @@
       `<h3>数据备份</h3>` +
       `<p class="sec-desc">导出与原版 Kelivo 相同格式的备份（ZIP，含 kelivo.db 与 settings.json，记忆与用户画像也在其中），可直接交给原版 Kelivo 恢复；也能导入原版 Kelivo 的 ZIP 备份。</p>` +
       `<div class="setting-row">` +
-      `<div><div class="sr-title">导出备份</div><div class="sr-desc">下载 <code>kelivo_backup_时间.zip</code>，原版 Kelivo 与 WebUI 都能恢复。</div></div>` +
+      `<div><div class="sr-title">导出备份</div><div class="sr-desc">下载 <code>kelivo_backup_时间.zip</code>（含聊天图片），原版 Kelivo 与 WebUI 都能恢复。</div></div>` +
       `<button class="btn-primary" type="button" data-action="backup-export">导出备份</button>` +
       `</div>` +
       `<div class="setting-row">` +
@@ -5331,7 +5331,7 @@
           const st = j.stats || {};
           applyBackupData(
             j.store,
-            `已导入 Kelivo 备份：${st.conversations || 0} 个话题、${st.messages || 0} 条消息、${st.providers || 0} 个供应商、${st.assistants || 0} 个助手、${st.memories || 0} 条记忆、${st.profileFields || 0} 项画像`
+            `已导入 Kelivo 备份：${st.conversations || 0} 个话题、${st.messages || 0} 条消息、${st.images || 0} 张图片、${st.providers || 0} 个供应商、${st.assistants || 0} 个助手、${st.memories || 0} 条记忆、${st.profileFields || 0} 项画像`
           );
           if (state.ui.memoryUi) renderMemoryOverlay();
         } catch (err) {
@@ -5583,7 +5583,7 @@
         }
         let msg;
         if (j.kind === 'kelivo-zip' && j.stats) {
-          msg = `已导入 Kelivo 备份：${j.stats.conversations} 个话题、${j.stats.messages} 条消息、${j.stats.providers} 个供应商、${j.stats.assistants} 个助手、${j.stats.memories || 0} 条记忆、${j.stats.profileFields || 0} 项画像`;
+          msg = `已导入 Kelivo 备份：${j.stats.conversations} 个话题、${j.stats.messages} 条消息、${j.stats.images || 0} 张图片、${j.stats.providers} 个供应商、${j.stats.assistants} 个助手、${j.stats.memories || 0} 条记忆、${j.stats.profileFields || 0} 项画像`;
         } else {
           msg = j.safetyFile ? '已从 WebDAV 恢复，原数据已自动备份' : '已从 WebDAV 恢复';
         }
