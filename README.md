@@ -16,7 +16,7 @@
 | **Cloudflare Workers** | 点「Deploy to Cloudflare Workers」→ 授权 GitHub → 自动创建 Worker、静态资源与 KV | Workers KV（绑定 `KELIVO_KV`：键 `store` 存数据，`img:<id>` 存聊天图片） | `wrangler.jsonc`、`cloud/cloudflare.mjs` |
 | **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间：`store.json` 存数据，`img/<id>` 存聊天图片） | `edgeone.json`、`cloud-functions/api/*.js` |
 
-- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store`、`/api/uploads` 与本地版行为一致（包括三种协议的流式聊天、Web Search / Web Fetch 工具循环与图片发送）
+- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store`、`/api/uploads` 与本地版行为一致（包括三种协议的流式聊天、Web Search / Web Fetch 与原版记忆工具循环、图片发送）
 - 云端版把数据存在平台存储里，换设备打开同一个地址即可继续使用；**设置页的「数据备份」会改为云端说明**——原版 Kelivo ZIP 备份的导入 / 导出与 WebDAV 备份依赖本机文件系统与 SQLite，只在本地 `node server.mjs` 运行时可用
 - Cloudflare KV 在 `wrangler.jsonc` 里只写了绑定名，首次部署时 Wrangler 会自动创建命名空间（Beta 自动预置）；也可以自己在控制台创建后把 `id` 填进去
 - **EdgeOne Makers 的函数超时（SSE 长连接）**：Cloud Functions 默认单次请求最长只能跑 **30 秒**，超时会被平台直接掐断 SSE 连接（表现为回复到一半停住或空回复）。`edgeone.json` 里已设置 `cloudFunctions.nodejs.maxDuration: 120`（免费版上限 120 秒，专业版可到 900 秒），单次回复 / 多轮工具循环最长约 2 分钟；超过仍会被平台中断，此时前端会提示「连接提前中断」而不再静默空白。需要更长回复时请用本地版、Cloudflare，或升级后调高 `maxDuration`
@@ -108,15 +108,18 @@ server {
 - **Web Search · 本地搜索**：WebUI 服务端调用搜索 API，把结果以 function calling（`search_web`）交给模型，要求模型用 `[cite:id]` 标注来源
   - 已接入 **Brave Search API**（`api.search.brave.com/res/v1/web/search`，使用 Brave API Key）与 **DeepSeek 官方 Search API**（`api.deepseek.com/v1/tools/search`，使用 DeepSeek API Key；留空时自动尝试供应商列表里的 DeepSeek 供应商密钥）
   - 可选每次返回的结果条数（1–20，默认 10）；设置页内置「测试本地搜索」，可直接试搜并查看结果或错误详情
-- **Web Fetch · 本地抓取**：WebUI 服务端直接请求网页（Chrome UA、跟随重定向、自动识别 UTF-8 / GBK 等编码），移除脚本 / 样式 / 导航 / 页脚等噪声后把正文转成 Markdown；超过 100,000 字符会截断，模型可通过 `fetch_url` 的 `start_index` 按每段 10,000 字符继续读取；出于安全考虑拒绝本机与内网地址，不支持登录 / 付费墙页面
+- **Web Fetch · 本地抓取**：工具名、schema、返回文本与错误格式对齐原版 APP 的 `@kelivo/fetch`（`kelivo_fetch`）：
+  - 参数 `url`（必须是带 `http://` / `https://` 的完整地址）、`method`（`GET` / `POST`）、`headers`、`body`（字符串或 JSON 值，仅 POST；UTF-8，缺省 `Content-Type: application/json; charset=utf-8`）、`max_length`（默认 5,000，范围 1–20,000）、`start_index`（仅 GET 可续读）、`raw`（返回原始源码）
+  - 返回的是纯文本而不是 JSON 包装：HTML 会移除脚本 / 样式 / 导航 / 页脚并优先取 `main` / `article` / `[role=main]` 转成压缩 Markdown；JSON 响应会规范化；超长时返回原版格式的 `[Content truncated: showing characters … Call kelivo_fetch with start_index=… to continue.]`（POST 则提示提高 `max_length`，不能续读）
+  - 非 2xx 响应按原版返回 `HTTP <status>` 加响应正文（同样受 `max_length` 限制），参数错误文本也与原版一致；不支持登录 / 付费墙页面
 - **云端处理**：请求里附带供应商原生的搜索 / 抓取工具，由模型在云端直接完成——
   - Gemini：`google_search`（搜索）、`url_context`（抓取）
   - Claude（仅 Anthropic 官方接口 `api.anthropic.com`；兼容中转会提示不支持）：`web_search_20250305`、`web_fetch_20250910` 服务端工具
   - OpenRouter：`openrouter:web_search`、`openrouter:web_fetch`；通义千问 DashScope：`enable_search`；智谱、Vercel、MiMo：内置 `web_search`
   - DeepSeek 官方供应商（baseUrl 或名称 / ID 含 deepseek）：使用该供应商的 API Key 调用 DeepSeek 官方 `/v1/tools/search`、`/v1/tools/fetch`
   - 其它普通 OpenAI 兼容中转 / 模型不支持云端模式，选中时会给出明确提示并建议改用本地模式
-- 工具调用支持三种协议（OpenAI 兼容流式 / 非流式 tool_calls 多轮循环、Anthropic `tool_use` + `tool_result`、Gemini `functionCall` + `functionResponse`，并保留 thoughtSignature）；最多 8 轮；本地搜索 / 抓取与 DeepSeek 云端工具共用同一工具循环
-- 回复中会显示工具活动卡片（「网页搜索 · 关键词 · N 条结果」「网页抓取 · 标题 · 字符数」，可展开查看来源列表、抓取卡片带原文链接），`[cite:id]` 会渲染为可点击的编号来源角标；工具记录随消息保存在本地，刷新后仍可查看；多轮请求的 Token 用量会累计汇总
+- 工具调用支持三种协议（OpenAI 兼容流式 / 非流式 tool_calls 多轮循环、Anthropic `tool_use` + `tool_result`、Gemini `functionCall` + `functionResponse`，并保留 thoughtSignature）；最多 8 轮；`search_web`、`kelivo_fetch` 与原版记忆工具共用同一工具循环
+- 回复中会显示工具活动卡片（「网页搜索 · 关键词 · N 条结果」「网页抓取 · 地址 · 字符数」「记忆读取 / 记忆搜索 / 记忆更新 / 记忆修改 / 记忆归档 / 用户画像 / 历史对话搜索」），可展开查看来源列表、抓取卡片带原文链接；`[cite:id]` 会渲染为可点击的编号来源角标；工具记录随消息保存在本地，刷新后仍可查看；多轮请求的 Token 用量会累计汇总
 - 修改设置后立即作用于下一次回复；本地 / 云端模式会体现在上下文的「工具」分项估算中
 
 **图片输入（视觉模型）**
@@ -160,9 +163,24 @@ server {
 - **全部记忆**：搜索、按范围（全部 / 仅全局 / 助手）、类型（身份 / 工作流 / 语气 / 指令）、状态（活跃 / 已归档）筛选；多选后批量归档 / 恢复 / 删除；「添加记忆」可新建，编辑 / 删除单条
 - **新建 / 编辑记忆**：内容、类型、范围（全局 / 仅本助手）；选择「仅本助手」时可指定所属助手
 - **用户画像**：希望怎么称呼我、性别、代词、偏好语言、时区、职业、所在地七个内置字段，以及可添加 / 编辑 / 清除的自定义字段
-- 记忆注入：在助手「记忆」分页开启「使用长期记忆」后，对话会将生效的全局记忆与该助手范围内的记忆、以及用户画像整理成 `<user_profile>` / `<user_memory>` 区块附在系统提示词中，并受「每类注入条数」限制；开启「使用旧版记忆」时只使用助手自己的旧版记忆列表
-- **主动记忆工具**：开启长期记忆后，WebUI 会为支持函数调用的模型注册 `memory_recall`（按关键词/类型检索当前助手可用的活跃记忆）与 `memory_update`（新增 / 更新 / 删除记忆）。工具可直接检索注入上限之外的内容；新增记忆默认仅属于当前助手，只有用户明确要求所有助手都记住时才写为全局。模型只应保存长期事实、偏好、工作流或明确指令，不保存密钥、临时任务或聊天原文；工具执行成功后会实时同步到记忆列表
-- 与原版一致，记忆属于具体助手或全局范围；原版备份中的记忆与用户画像可完整导入，导出备份时也会一并写入
+- 记忆注入：在助手「记忆」分页开启「使用长期记忆」后，注入原版 APP 的记忆规则（`## 长期记忆`），再把生效的全局记忆与该助手范围内的记忆、以及用户画像整理成 `<user_profile>` / `<user_memory>` 区块附在系统提示词中，并受「每类注入条数」限制；会话级记忆只在创建它的会话里注入；开启「使用旧版记忆」时使用助手的旧版记忆列表与原版旧版记忆规则
+- **原生记忆工具（与原版 APP 同名同协议）**：开启长期记忆后注册 `memory_read`、`memory_search_profile`、`memory_update`、`memory_edit`、`memory_delete`、`update_user_profile`；开启「允许回忆过去对话」额外注册 `chat_search`；使用旧版记忆模式时注册 `create_memory`、`edit_memory`、`delete_memory`
+  - 工具描述与参数 schema 逐项对齐原版；`memory_update` 按助手的「记忆写入范围」决定全局 / 本助手 / 会话内，只有策略为「模型自选」时才暴露 `scope` 参数
+  - 返回 JSON 与原版一致：`memory_read` 的分页字段与条目摘要、`memory_search_profile` 的 `matched` / `related`、`memory_update` 的 `NEW / MERGE / CONFLICT / SKIP`（含 `archivedId`）、`memory_edit` 的 `EDIT`、`memory_delete` 的软归档 `ARCHIVE`、`update_user_profile` 的 `PROFILE_UPDATE`（`updated / cleared / rejected`）、`chat_search` 的 `results`（会话 id / 标题 / 摘要 / 角色 / 日期 / 片段）；错误统一为 `{type:"tool_error",error,message,tool,instruction?}`
+  - `memory_update` 会像原版一样调用「记忆处理模型」执行 Smart Add 去重合并（`NEW / MERGE / CONFLICT / SKIP`）；未配置处理模型或模型返回异常时退化为精确重复 SKIP / 新增 NEW
+  - 删除是软归档，可在记忆设置中恢复；关联记忆（`relatedIds`）互链、归档时清理反向引用、`memory_search_profile` 返回关联条目都与原版一致
+  - 工具执行成功后会通过 SSE `memory_changed` 实时同步记忆列表、用户画像与旧版记忆；该事件不写入聊天消息正文
+- 与原版一致，记忆属于具体助手或全局范围；原版备份中的记忆与用户画像可完整导入，导出备份时也会一并写入（包含 `conversationId`）
+
+**与原版 APP 的工具同步范围与差异**
+- 已对齐（同一套工具名 / 参数 / 返回 / 使用说明）：`search_web`、`kelivo_fetch`、`memory_read`、`memory_search_profile`、`memory_update`、`memory_edit`、`memory_delete`、`update_user_profile`、`chat_search`，以及旧版模式下的 `create_memory` / `edit_memory` / `delete_memory`；助手字段 `memoryWriteScope`、`allowPastConversationRecall` 会随原版备份导入 / 合并导出
+- **不在同步范围**：原版的设备本地工具（时间 / 剪贴板 / 日历 / 位置 / 通知等）、工作区工具（`shell` / `read_file` / `write_file` / 编辑 / 目录 / glob / grep / `view_image`）、第三方 MCP 服务器、子代理工具、供应商云端原生搜索 / 抓取（由各供应商自己的协议定义，不是 APP 注册给模型的函数工具）
+- **已知差异**：
+  1. `search_web` 的本地搜索服务由 WebUI 的 Brave / DeepSeek Search 配置驱动，原版 APP 可按设备选择更多搜索后端；工具名、参数与 `items[]` 结构一致，但结果来源和条数由 WebUI 设置决定（没有预合成 `answer` 时不输出该字段）
+  2. `kelivo_fetch` 的本地实现是 Node 侧等价实现：参数校验、截断提示、错误格式与输出文本结构对齐原版，但 HTML→Markdown 转换器与原版 `html2md` 并非逐字节相同，复杂页面排版可能有细微差异；`fetch` 请求由 WebUI 服务端发出，受服务器网络与部署平台限制（云端平台可能限制内网 / 部分出网），且默认不再额外拦截本机 / 内网地址以保持原版行为，公网部署请自行加访问控制
+  3. DeepSeek 云端抓取模式复用 `kelivo_fetch` 名称与 schema，但 DeepSeek 接口只接受 URL（仅 GET），`method=POST`、`headers`、`raw` 等原版本地能力不可用；需要完整抓取能力时请选择「本地抓取」
+  4. 原版的对话临时模式（temporary conversation）与自动后台记忆整理 / Gatekeeper / Extract / Profile Distiller / 流程追踪尚未接入；WebUI 只实现了 `memory_update` 的 Smart Add 判定，不自动从对话中提取记忆
+  5. 原版工作区 / 设备工具对应的助手开关在 WebUI 中仍只是占位设置
 
 **数据**
 - 全部保存在本机 `data/store.json`（设置、供应商、助手、话题、记忆、用户画像）
@@ -205,7 +223,9 @@ kelivo-web/
 ├─ wrangler.jsonc          # Cloudflare Workers 配置（静态资源 public/、nodejs_compat、KELIVO_KV 自动预置）
 ├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数、maxDuration 120 秒）
 ├─ kelivo-merge.mjs        # 以 data/kelivo-source.zip 为底的差异合并导出（保留附件与原版专属数据）
-├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、本地抓取、云端原生工具与执行器
+├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、云端原生工具与三家协议工具注册
+├─ kelivo-fetch.mjs        # 原版 @kelivo/fetch（kelivo_fetch）协议：参数校验、GET/POST、HTML→Markdown、截断与错误文本
+├─ memory-tools.mjs        # 原版记忆工具：memory_read/search_profile/update/edit/delete、update_user_profile、chat_search 与旧版工具、Smart Add
 ├─ kelivo-schema.sql       # 原版 Kelivo 数据库（schema v9）的建表/索引/触发器语句，导出 ZIP 时用于建库
 ├─ tools/mock-upstream.mjs # 用于离线测试的 OpenAI 兼容模拟上游
 ├─ tools/mock-webdav.mjs   # 用于离线测试的模拟 WebDAV 服务（PROPFIND/GET/PUT）
@@ -229,7 +249,7 @@ kelivo-web/
 | `/api/websearch/test` | POST | 用当前本地搜索配置（Brave / DeepSeek）执行一次测试搜索 |
 | `/api/uploads` | POST | 上传聊天图片（PNG / JPEG / WebP / GIF，单张 ≤ 5 MB），返回 `{ ok, image: { id, mime, name, width, height, size } }` |
 | `/api/uploads/:id` | GET | 读取已上传的聊天图片（`message.images[].id` 引用；本地读 `data/uploads/`，云端读 KV / Blob） |
-| `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`error`、`done`）；启用 Web Search / Web Fetch 时自动处理 function calling 工具循环 |
+| `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`memory_changed`、`error`、`done`）；启用 Web Search / Web Fetch / 记忆工具时自动处理 function calling 工具循环 |
 | `/api/backup/export-kelivo` | POST | 按原版 Kelivo 备份格式（ZIP，含 `database/kelivo.db`、聊天图片 `upload/`、`image` 消息分段与 `asset_rows`）导出当前数据 |
 | `/api/backup/import-kelivo` | POST | 上传原版 Kelivo ZIP 备份并转换为本地数据（含记忆、用户画像与聊天图片），同时保留原始 ZIP 供合并导出 |
 | `/api/backup/drop-source` | POST | 丢弃 `kelivo-source.zip`（从旧 JSON 备份恢复时调用，之后导出退回投影导出） |
@@ -241,9 +261,9 @@ kelivo-web/
 
 ## 已知限制
 
-- 已支持给模型发图片（多模态视觉输入，见上面「图片输入」）；没有 PDF / 其它文件附件、MCP、工作区/终端（数学公式由 KaTeX 渲染，但 Mermaid 图表仍按代码块显示）；工具调用仅实现 Web Search / Web Fetch（本地搜索 / 云端处理），多轮工具调用的中间结果不写回话题历史（只保留最终回复与工具卡片）
-- 助手的「本地工具」里只有「时间信息」实际生效；其余开关、`允许回忆过去对话`、`独立对话指令注入` 等会被保存但暂未实现对应能力
-- 记忆：WebUI 不运行原版的后台自动整理流程（Gatekeeper / Extract / Smart Add / Profile Distiller 只是可编辑的提示词模板，不会自动调用模型生成记忆），也不支持流程追踪记录；新建、编辑、导入导出、用户画像与记忆注入均已实现
+- 已支持给模型发图片（多模态视觉输入，见上面「图片输入」）；没有 PDF / 其它文件附件、MCP、工作区/终端（数学公式由 KaTeX 渲染，但 Mermaid 图表仍按代码块显示）；函数工具已实现 Web Search / Web Fetch 与原版记忆工具组，多轮工具调用的中间结果不写回话题历史（只保留最终回复与工具卡片）
+- 助手的「本地工具」里只有「时间信息」实际生效（注入当前时间，不是原版的 `get_time_info` 函数工具）；其余设备类开关、`独立对话指令注入` 等会被保存但暂未实现对应能力；`允许回忆过去对话` 已通过 `chat_search` 实际生效
+- 记忆：WebUI 不运行原版的后台自动整理流程（Gatekeeper / Extract / Profile Distiller 只是可编辑的提示词模板，不会自动调用模型生成记忆），也不支持流程追踪记录；`memory_update` 的 Smart Add 会调用已配置的处理模型；新建、编辑、导入导出、用户画像、记忆注入与原生记忆工具均已实现
 - 设置中的 MCP、工作区、技能、快捷短语（全局）、指令注入、世界书、语音服务、网络代理为占位页；助手的技能 / MCP / 委派分页同样暂未接入
 - 不支持多标签页同步：同时打开两个标签页保存时会互相覆盖
 - 历史记录保存方式很简单（每次保存整份覆盖写入）

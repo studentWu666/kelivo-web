@@ -148,11 +148,11 @@ async function handleChat(request, storage) {
         }
       }
       const memoryPlan = createMemoryPlan(payload, {
-        load: async () => normalizeStore(await storage.get()),
-        mutate: async (entries) => {
+        mutate: async (fn) => {
           const current = normalizeStore(await storage.get());
-          current.memoryEntries = entries;
-          await storage.set(JSON.stringify(current));
+          const out = await fn(current);
+          if (out && out.save) await storage.set(JSON.stringify(current));
+          return out;
         },
       });
       if (memoryPlan) plan = plan || { search: null, fetch: null };

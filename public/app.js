@@ -150,14 +150,43 @@
     };
   }
 
-  // Mirrors server-side web-tools.mjs so the context panel can estimate the
-  // tokens used by the function-calling definitions and the citation prompt.
+  // Mirrors server-side web-tools.mjs for the context panel and request build.
   const WEB_SEARCH_TOOL_DESC =
     'Search the web for current information, news, and real-time data. Response format: items[] (index, id, title, url, text); answer optional. Cite supporting results with [cite:id] using the exact id from the tool result.';
   const WEB_FETCH_TOOL_DESC =
-    'Read a web page and return its main content as Markdown. Long pages come back in parts; call again with next_start_index as start_index. Response: url, title, content, total_length, next_start_index.';
+    'Fetch the public contents of a web page. Only fetch a URL that already appears in the conversation; HTML is simplified to compact Markdown with bounded output by default. Continue truncated content with start_index; use raw=true only when exact source is required.';
   const WEB_SEARCH_CITATIONS_PROMPT =
-    '<citations>\nWhen a statement in your answer is based on a search_web result, append a citation marker immediately after that statement: [cite:id], where id is the exact `id` field of the supporting result item.\n- Copy ids exactly as returned by the tool. Never invent, renumber, or reuse ids from other results.\n- Place markers inline right after the supported statement (after its punctuation). Do not add a "References" or "Sources" section.\n</citations>';
+    '<citations>\nWhen a statement in your answer is based on a search_web result, append a citation marker immediately after that statement: [cite:id], where id is the exact `id` field of the supporting result item.\n- Example: "The event took place yesterday afternoon. [cite:a1b2c3]"\n- Chain markers when several results support one statement: [cite:a1b2c3][cite:d4e5f6]\n- Copy ids exactly as returned by the tool. Never invent, renumber, or reuse ids from other results.\n- Place markers inline right after the supported statement (after its punctuation). Do not collect them at the end of the response, and do not add a "References" or "Sources" section — the app renders citations from the inline markers.\n- Statements from your own knowledge take no marker.\n</citations>';
+
+  const MEMORY_WRITE_SCOPES = ['alwaysGlobal', 'alwaysAssistant', 'perConversation', 'toolDefaultGlobal', 'toolDefaultAssistant'];
+  const MEMORY_SCOPE_LABELS = {
+    alwaysGlobal: ['一律全局', '新记忆对所有助手可见'],
+    alwaysAssistant: ['一律本助手', '新记忆只对本助手可见'],
+    perConversation: ['会话内', '新记忆只保留在学到它的那个会话里'],
+    toolDefaultGlobal: ['模型自选（默认全局）', '模型可选择全局或本助手，缺省写入全局'],
+    toolDefaultAssistant: ['模型自选（默认本助手）', '模型可选择全局或本助手，缺省写入本助手'],
+  };
+  const MEMORY_RULES_EN = `## Long-term memory
+
+The conversation may contain memory information provided by the system. It is not what the user said in the current turn:
+
+- <user_profile> holds stable facts about the user, such as how they want to be addressed, language preference and timezone.
+- <user_memory type="..."> holds long-term memory in four categories. Each line looks like \`- [2026-08-07] content\`, where the bracket is the date this entry was last updated. Entries prefixed with \`(assistant) \` belong only to the current assistant; the rest are visible to all assistants.
+- A block marked mode="summary" means the category has the number of entries given by the total attribute, and only the most recent ones indicated by the shown attribute are listed. Use memory_search_profile when you need more.
+- An empty tag such as <user_memory type="voice"/> means the category currently has no entries.
+- A <user_memory_update> appearing mid-conversation is the latest complete snapshot. Replace the memory you saw earlier with it.
+
+When addressing the user, use preferred_name from <user_profile> if present. Otherwise do not guess, and never use the name of another person that appears in memory.
+
+When the user reveals something that will still be true in a different conversation, write one entry with memory_update. The test is: if you started a fresh conversation, would not knowing this make your answer worse?
+
+Do not write: temporary context from this conversation, conclusions you inferred but the user did not confirm, topics the user merely mentioned in passing, or facts that can be looked up directly in the chat history.
+
+Write complete third-person statements about the user. Do not use words like "this" or "just now" that point back to the current conversation. The system deduplicates and merges automatically, so you do not need to read first and rewrite the whole entry.
+
+When the user says an entry is wrong, use memory_edit to fix it or memory_delete to archive it.`;
+  const CHAT_SEARCH_RULE_ZH = '需要回忆之前聊过的内容时，用 chat_search 按关键词搜索历史对话，不要凭印象作答。';
+  const CHAT_SEARCH_RULE_EN = 'When you need to recall something discussed before, use chat_search to search past conversations by keyword. Do not answer from impression.';
 
   const DEFAULT_TITLE = '新话题';
   // Treat both the current and the legacy default title as "untitled".
@@ -500,6 +529,7 @@
       memories: [],
       memoryEnabled: false,
       memoryRecall: false,
+      memoryWriteScope: 'alwaysGlobal',
       tools: { imageGen: false, browser: false, time: true, clipboard: false, tts: false, askUser: true, calculator: false, appControl: false },
       quickPhrases: [],
       customHeaders: '',
@@ -519,6 +549,8 @@
     if (!Array.isArray(out.memories)) out.memories = [];
     if (!Array.isArray(out.quickPhrases)) out.quickPhrases = [];
     if (!Array.isArray(out.regexRules)) out.regexRules = [];
+    out.memoryWriteScope = MEMORY_WRITE_SCOPES.includes(out.memoryWriteScope) ? out.memoryWriteScope : 'alwaysGlobal';
+    out.memoryRecall = !!out.memoryRecall;
     return out;
   }
 
@@ -615,6 +647,7 @@
       createdAt,
       updatedAt,
     };
+    if (raw.conversationId) out.conversationId = String(raw.conversationId);
     if (Array.isArray(raw.migrationIds) && raw.migrationIds.length) out.migrationIds = raw.migrationIds.map(String);
     return out;
   }
@@ -658,6 +691,50 @@
     const m = memCfg();
     const cur = m.prompts && typeof m.prompts[key] === 'string' ? m.prompts[key] : '';
     return cur || memoryDefaultPrompt(key);
+  }
+
+  function resolvedMemoryPromptLang() {
+    const p = memCfg().promptLang;
+    if (p === 'en') return 'en';
+    if (p === 'zh') return 'zh';
+    return String(navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  }
+
+  // Mirrors MemoryPrompts.rules / rulesPastConversationRecall injection.
+  function memoryRulesText(asst) {
+    if (!asst) return '';
+    const legacy = !!memCfg().legacyMode;
+    const lang = resolvedMemoryPromptLang();
+    const parts = [];
+    if (asst.memoryEnabled) {
+      if (legacy) {
+        const p = nowParts();
+        const raw = memoryPromptValue('legacyRules') || '';
+        parts.push(raw.replace(/\{\{currentTime\}\}/g, p.datetime));
+      } else {
+        parts.push(lang === 'en' ? MEMORY_RULES_EN : memoryPromptValue('rules'));
+      }
+    }
+    if (!legacy && asst.memoryRecall) parts.push(lang === 'en' ? CHAT_SEARCH_RULE_EN : CHAT_SEARCH_RULE_ZH);
+    return parts.filter(Boolean).join('\n\n');
+  }
+
+  function buildMemoryModelPayload() {
+    const m = memCfg();
+    if (!m.model || !m.modelProviderId) return null;
+    const p = state.providers.find((x) => x.id === m.modelProviderId);
+    if (!p) return null;
+    return {
+      provider: {
+        type: p.type || 'openai',
+        baseUrl: p.baseUrl || '',
+        apiKey: p.apiKey || '',
+        id: p.id || '',
+        name: p.name || '',
+      },
+      model: m.model,
+      thinkingEnabled: !!m.thinkingEnabled,
+    };
   }
 
   function resolveAssistantModel(a) {
@@ -801,7 +878,7 @@
       .replace(/"/g, '&quot;');
   }
 
-  function buildMemoryInjectionParts(asst) {
+  function buildMemoryInjectionParts(asst, conv) {
     if (!asst) return { profile: '', memories: '', text: '' };
     const cfg = memCfg();
     const parts = [];
@@ -826,8 +903,11 @@
       }
     }
     let memoryBlock = '';
+    const convId = conv && conv.id ? String(conv.id) : '';
     const active = state.memoryEntries.filter(
-      (m) => m.status === 'active' && String(m.content || '').trim() && (m.scope === 'global' || (m.scope === 'assistant' && m.assistantId === asst.id))
+      (m) => m.status === 'active' && String(m.content || '').trim() &&
+        (m.scope === 'global' || (m.scope === 'assistant' && m.assistantId === asst.id)) &&
+        (!m.conversationId || (convId && String(m.conversationId) === convId))
     );
     if (active.length) {
       const maxItems = Math.max(1, Math.min(100, Number(cfg.injectMaxItems) || 10));
@@ -870,23 +950,19 @@
     return { profile: profileBlock, memories: memoryBlock, text: parts.join('\n') };
   }
 
-  function buildMemoryInjectionBlocks(asst) {
-    return buildMemoryInjectionParts(asst).text;
+  function buildMemoryInjectionBlocks(asst, conv) {
+    return buildMemoryInjectionParts(asst, conv).text;
   }
 
   // Web Search / Web Fetch tool definitions + citation prompt that are actually
   // sent with the next request (local function-calling mode).
   function webToolsPromptParts() {
     const w = webSearchCfg();
-    const parts = [];
-    if (w.search.enabled && w.search.mode === 'local') {
-      parts.push(`工具 search_web（function calling）：${WEB_SEARCH_TOOL_DESC}`);
-    }
-    if (w.fetch.enabled && w.fetch.mode === 'local') {
-      parts.push(`工具 fetch_url（function calling）：${WEB_FETCH_TOOL_DESC}`);
-    }
-    if (w.search.enabled && w.search.mode === 'local') parts.push(WEB_SEARCH_CITATIONS_PROMPT);
-    return parts.join('\n\n');
+    // Native app only injects the citation contract; tool schemas themselves
+    // are sent through the provider's function-calling API, not duplicated in
+    // the system prompt.
+    if (w.search.enabled && w.search.mode === 'local') return WEB_SEARCH_CITATIONS_PROMPT;
+    return '';
   }
 
   // Splits the system prompt into the exact sections that are sent upstream so
@@ -912,23 +988,27 @@
       toolsText = toolsText ? `${toolsText}\n\n${webToolsText}` : webToolsText;
     }
     if (asst) {
+      // Native rules (and chat_search guidance) are injected even when the
+      // memory list itself is empty.
+      const memRules = memoryRulesText(asst);
+      const memParts = [];
+      if (memRules) memParts.push(memRules);
       if (asst.memoryEnabled) {
         const cfg = memCfg();
-        const memParts = [];
         if (!cfg.legacyMode) {
-          const injParts = buildMemoryInjectionParts(asst);
+          const injParts = buildMemoryInjectionParts(asst, conv);
           if (injParts.text) {
-            memParts.push('以下内容由系统提供（用户画像与长期记忆），不是用户本轮发送的内容：\n' + injParts.text);
+            memParts.push('以下内容由系统提供，不是用户本轮发送的内容。\n' + injParts.text);
             memoryProfile = injParts.profile;
           }
         }
         // Legacy per-assistant memories stay available in both modes.
         const mems = (asst.memories || []).filter((m) => m && String(m.content || '').trim());
-        if (mems.length) memParts.push('## 长期记忆\n' + mems.map((m) => `- ${String(m.content).trim()}`).join('\n'));
-        if (memParts.length) {
-          memoryText = memParts.join('\n\n');
-          parts.push(memoryText);
-        }
+        if (mems.length) memParts.push('<memories>\n' + mems.map((m) => `- ${String(m.content).trim()}`).join('\n') + '\n</memories>');
+      }
+      if (memParts.length) {
+        memoryText = memParts.join('\n\n');
+        parts.push(memoryText);
       }
     }
     return { system: parts.join('\n\n'), base: baseText, tools: toolsText, memory: memoryText, memoryProfile };
@@ -1399,8 +1479,9 @@
     const base = asst ? asst.systemPrompt || '' : state.settings.systemPrompt || '';
     let memText = '';
     let legacyText = '';
-    if (asst && asst.memoryEnabled) {
-      if (!memCfg().legacyMode) memText = buildMemoryInjectionParts(asst).text;
+    if (asst && (asst.memoryEnabled || asst.memoryRecall)) {
+      const rulesText = memoryRulesText(asst);
+      if (!memCfg().legacyMode) memText = [rulesText, buildMemoryInjectionParts(asst, conv).text].filter(Boolean).join('\n');
       legacyText = (asst.memories || [])
         .filter((m) => m && String(m.content || '').trim())
         .map((m) => String(m.content).trim())
@@ -1734,7 +1815,7 @@
       const w = webSearchCfg();
       const webBits = [];
       if (w.search.enabled && w.search.mode === 'local') webBits.push('search_web');
-      if (w.fetch.enabled && w.fetch.mode === 'local') webBits.push('fetch_url');
+      if (w.fetch.enabled && w.fetch.mode === 'local') webBits.push('kelivo_fetch');
       const toolBits = [];
       if (snap.toolsEnabled || (b.tools || 0) > 0) toolBits.push('时间/内置');
       if (webBits.length) toolBits.push(`网页工具 ${webBits.join('、')}`);
@@ -2093,20 +2174,89 @@
   function msgToolsHtml(m) {
     const list = Array.isArray(m.tools) ? m.tools : [];
     if (!list.length) return '';
-    const rows = list.map((t) => {
-      const isFetch = t.name === 'fetch_url';
-      const isRecall = t.name === 'memory_recall';
-      const isMemoryUpdate = t.name === 'memory_update';
-      const viaCloud = t.via === 'cloud';
-      const label = isRecall ? '记忆检索' : isMemoryUpdate ? '记忆更新' : `${viaCloud ? '云端' : ''}${isFetch ? '网页抓取' : '网页搜索'}`;
-      const display = isRecall ? t.query || '最近记忆' : isMemoryUpdate ? ({ add: '新增', update: '更新', delete: '删除' }[t.action] || '更新') + (t.entry_id ? ` ${t.entry_id}` : '') : isFetch ? t.title || t.url || '' : t.query || '';
+    const metaInfo = (t) => {
+      const name = String(t.name || '');
+      const isSearch = name === 'search_web';
+      const isFetch = name === 'kelivo_fetch' || name === 'fetch_url';
+      const isLegacyFetch = name === 'fetch_url';
+      const isRead = name === 'memory_read';
+      const isMemSearch = name === 'memory_search_profile';
+      const isUpdate = name === 'memory_update';
+      const isEdit = name === 'memory_edit';
+      const isDelete = name === 'memory_delete';
+      const isProfile = name === 'update_user_profile';
+      const isChatSearch = name === 'chat_search';
+      const isLegacyCreate = name === 'create_memory';
+      const isLegacyEdit = name === 'edit_memory';
+      const isLegacyDelete = name === 'delete_memory';
+      let label = '网页搜索';
+      let ic = 'search';
+      let display = t.query || '';
+      if (isFetch) {
+        label = '网页抓取';
+        ic = 'file-text';
+        display = t.title || t.url || '';
+        if (t.method && t.method !== 'GET') display = `${t.method} ${display}`;
+      } else if (isRead) {
+        label = '记忆读取';
+        ic = 'brain';
+        display = t.type ? `类型 ${t.type}` : '全部记忆';
+        if (t.include_archived) display += ' · 含归档';
+      } else if (isMemSearch) {
+        label = '记忆搜索';
+        ic = 'brain';
+        display = t.query || '';
+      } else if (isUpdate) {
+        label = '记忆更新';
+        ic = 'brain';
+        const actLabel = { NEW: '新增', MERGE: '合并', CONFLICT: '冲突替换', SKIP: '跳过', EDIT: '修改', ARCHIVE: '归档', 'PROFILE_UPDATE': '画像更新', CREATE: '新增', DELETE: '删除', READ: '读取', SEARCH: '搜索', CHAT_SEARCH: '历史搜索' }[t.action] || '';
+        display = actLabel || (t.type ? `${t.type}${t.content ? '：' + String(t.content).slice(0, 32) : ''}` : '');
+      } else if (isEdit) {
+        label = '记忆修改';
+        ic = 'brain';
+        display = t.entry_id || t.id_arg || '';
+      } else if (isDelete) {
+        label = '记忆归档';
+        ic = 'brain';
+        display = t.entry_id || t.id_arg || '';
+      } else if (isProfile) {
+        label = '用户画像';
+        ic = 'user';
+        const keys = Array.isArray(t.fields) ? t.fields.map((f) => f.key).filter(Boolean) : [];
+        display = keys.length ? keys.join('、') : '';
+      } else if (isChatSearch) {
+        label = '历史对话搜索';
+        ic = 'search';
+        display = t.query || '';
+      } else if (isLegacyCreate) {
+        label = '旧版记忆新增';
+        ic = 'brain';
+        display = String(t.content || '').slice(0, 40);
+      } else if (isLegacyEdit) {
+        label = '旧版记忆修改';
+        ic = 'brain';
+        display = t.entry_id || t.id_arg || '';
+      } else if (isLegacyDelete) {
+        label = '旧版记忆删除';
+        ic = 'brain';
+        display = t.entry_id || t.id_arg || '';
+      } else if (isSearch) {
+        display = t.query || '';
+      } else {
+        label = t.label || name || '工具';
+      }
       let meta = '';
       if (t.status === 'running') meta = '进行中…';
       else if (t.status === 'error') meta = t.error || '失败';
-      else if (isRecall) meta = t.itemCount != null ? `${t.itemCount} 条记忆` : t.summary || '完成';
-      else if (isMemoryUpdate) meta = t.summary || '完成';
+      else if (isSearch) meta = t.itemCount != null ? `${t.itemCount} 条结果` : t.summary || '完成';
       else if (isFetch) meta = t.totalLength != null ? `${fmtInt(t.totalLength)} 字符` : t.summary || '完成';
-      else meta = t.itemCount != null ? `${t.itemCount} 条结果` : t.summary || '完成';
+      else if (isRead || isMemSearch || isChatSearch) meta = t.itemCount != null ? `${t.itemCount} 条` : t.summary || '完成';
+      else meta = t.summary || '完成';
+      const isMemory = isRead || isMemSearch || isUpdate || isEdit || isDelete || isProfile || isChatSearch || isLegacyCreate || isLegacyEdit || isLegacyDelete;
+      return { label, ic, display, meta, isSearch, isFetch, isMemory, isLegacyFetch };
+    };
+    const rows = list.map((t) => {
+      const info = metaInfo(t);
       const stateIcon =
         t.status === 'running'
           ? '<span class="mtool-spin"></span>'
@@ -2115,20 +2265,20 @@
             : icon('check', 14);
       const chip =
         `<div class="mtool-head">` +
-        `<span class="mtool-ic">${icon(isRecall || isMemoryUpdate ? 'brain' : isFetch ? 'file-text' : 'search', 14)}</span>` +
-        `<span class="mtool-label">${esc(label)}</span>` +
-        `<span class="mtool-title">${esc(display)}</span>` +
-        `<span class="mtool-meta${t.status === 'error' ? ' err' : ''}">${esc(meta)}</span>` +
+        `<span class="mtool-ic">${icon(info.ic, 14)}</span>` +
+        `<span class="mtool-label">${esc(info.label)}</span>` +
+        `<span class="mtool-title">${esc(info.display)}</span>` +
+        `<span class="mtool-meta${t.status === 'error' ? ' err' : ''}">${esc(info.meta)}</span>` +
         `<span class="mtool-state">${stateIcon}</span>` +
         `</div>`;
-      if (isFetch && t.status === 'done') {
+      if (info.isFetch && t.status === 'done') {
         const href = t.url || '';
         const extra = href
           ? `<a class="mtool-src" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(urlHost(href) || href)}</a>`
           : '';
         return `<div class="mtool done">${chip}${extra}</div>`;
       }
-      if (!isFetch && !isRecall && !isMemoryUpdate && t.status === 'done' && Array.isArray(t.items) && t.items.length) {
+      if (info.isSearch && t.status === 'done' && Array.isArray(t.items) && t.items.length) {
         const links = t.items
           .map(
             (it) =>
@@ -2777,7 +2927,20 @@
     };
     const wcfg = webSearchCfg();
     if (wcfg.search.enabled || wcfg.fetch.enabled) payload.webTools = buildWebToolsPayload(wcfg);
-    if (asst && asst.memoryEnabled) payload.memoryTools = { enabled: true, assistantId: asst.id };
+    if (asst && (asst.memoryEnabled || asst.memoryRecall)) {
+      const mcfg = memCfg();
+      payload.memoryTools = {
+        enabled: !!asst.memoryEnabled,
+        assistantId: asst.id,
+        legacyMode: !!mcfg.legacyMode,
+        writeScope: MEMORY_WRITE_SCOPES.includes(asst.memoryWriteScope) ? asst.memoryWriteScope : 'alwaysGlobal',
+        allowPastConversationRecall: !!asst.memoryRecall,
+        conversationId: String(conv.id || ''),
+        promptLang: resolvedMemoryPromptLang(),
+        smartAddPrompt: (mcfg.prompts && typeof mcfg.prompts.smartAdd === 'string') ? mcfg.prompts.smartAdd : '',
+        memoryModel: buildMemoryModelPayload(),
+      };
+    }
     if (asst) {
       if (asst.topPEnabled) payload.topP = Math.min(1, Math.max(0, Number(asst.topP)));
       if (asst.maxTokensEnabled && Number(asst.maxTokens) > 0) payload.maxTokens = Math.floor(Number(asst.maxTokens));
@@ -2845,15 +3008,29 @@
             }
           } else if (ev.type === 'tool_start') {
             const tools = am.tools || (am.tools = []);
+            const inp = ev.input && typeof ev.input === 'object' ? ev.input : {};
             tools.push({
               id: ev.id || uid('t'),
               name: ev.name || 'search_web',
               via: ev.via || '',
               label: ev.label || '',
-              query: ev.input && ev.input.query ? String(ev.input.query) : '',
-              url: ev.input && ev.input.url ? String(ev.input.url) : '',
-              action: ev.input && ev.input.action ? String(ev.input.action) : '',
-              entry_id: ev.input && ev.input.entry_id ? String(ev.input.entry_id) : '',
+              query: inp.query ? String(inp.query) : '',
+              url: inp.url ? String(inp.url) : '',
+              action: inp.action ? String(inp.action) : '',
+              entry_id: inp.entry_id || inp.id ? String(inp.entry_id || inp.id) : '',
+              method: inp.method ? String(inp.method) : '',
+              max_length: inp.max_length != null ? Number(inp.max_length) : null,
+              start_index: inp.start_index != null ? Number(inp.start_index) : 0,
+              raw: inp.raw === true,
+              id_arg: inp.id ? String(inp.id) : '',
+              type: inp.type ? String(inp.type) : '',
+              content: inp.content ? String(inp.content) : '',
+              scope: inp.scope ? String(inp.scope) : '',
+              include_archived: inp.include_archived === true,
+              limit: inp.limit != null ? Number(inp.limit) : null,
+              offset: inp.offset != null ? Number(inp.offset) : null,
+              conversation_id: inp.conversation_id ? String(inp.conversation_id) : '',
+              fields: Array.isArray(inp.fields) ? inp.fields : [],
               status: 'running',
               startedAt: Date.now(),
             });
@@ -2868,6 +3045,7 @@
             item.status = ev.ok ? 'done' : 'error';
             item.summary = ev.summary || '';
             item.error = ev.error || '';
+            if (ev.action) item.action = String(ev.action);
             if (Array.isArray(ev.items)) item.items = ev.items;
             if (ev.itemCount != null) item.itemCount = ev.itemCount;
             if (ev.title) item.title = ev.title;
@@ -2879,17 +3057,43 @@
             saveSoon(1200);
           } else if (ev.type === 'memory_changed') {
             memorySaveEpoch += 1;
-            if (ev.entry && ev.entry.id) {
-              const entry = normalizeMemoryEntry(ev.entry);
-              const idx = state.memoryEntries.findIndex((m) => String(m.id) === String(ev.entry.id));
-              if (entry) {
-                if (idx >= 0) state.memoryEntries[idx] = entry;
-                else state.memoryEntries.push(entry);
+            const upsertMemory = (raw) => {
+              const entry = normalizeMemoryEntry(raw);
+              if (!entry) return;
+              const idx = state.memoryEntries.findIndex((m) => String(m.id) === String(entry.id));
+              if (idx >= 0) state.memoryEntries[idx] = entry;
+              else state.memoryEntries.push(entry);
+            };
+            if (ev.entry && ev.entry.id) upsertMemory(ev.entry);
+            if (ev.archivedEntry && ev.archivedEntry.id) upsertMemory(ev.archivedEntry);
+            if (ev.archivedId) {
+              const old = state.memoryEntries.find((m) => String(m.id) === String(ev.archivedId));
+              if (old) {
+                old.status = 'archived';
+                if (Array.isArray(old.relatedIds)) old.relatedIds = old.relatedIds.filter((x) => String(x) !== String(ev.archivedId));
+              }
+              for (const m of state.memoryEntries) {
+                if (Array.isArray(m.relatedIds)) m.relatedIds = m.relatedIds.filter((x) => String(x) !== String(ev.archivedId));
               }
             }
             if (ev.deletedId) state.memoryEntries = state.memoryEntries.filter((m) => String(m.id) !== String(ev.deletedId));
+            for (const raw of Array.isArray(ev.profileUpdated) ? ev.profileUpdated : []) {
+              const f = normalizeProfileField(raw);
+              if (!f) continue;
+              const idx = state.profileFields.findIndex((x) => String(x.id) === String(f.id));
+              if (idx >= 0) state.profileFields[idx] = f;
+              else state.profileFields.push(f);
+            }
+            for (const key of Array.isArray(ev.profileCleared) ? ev.profileCleared : []) {
+              state.profileFields = state.profileFields.filter((f) => String(f.id) !== String(key));
+            }
+            if (ev.legacy && ev.legacy.assistantId) {
+              const a = findAssistant(ev.legacy.assistantId);
+              if (a && Array.isArray(ev.legacy.legacyMemories)) a.memories = ev.legacy.legacyMemories;
+            }
             saveSoon(0);
             refreshMemoryUi();
+            if (state.ui.assistantDetail) renderAssistantDetail();
             schedulePaint();
           } else if (ev.type === 'usage') {
             const u = am.usage && typeof am.usage === 'object' ? am.usage : {};
@@ -3901,8 +4105,8 @@
 
     const fetchLocal =
       `<div class="ws-local">` +
-      `<div class="ws-note-block">${icon('globe', 15)}<span>由 WebUI 服务端直接请求网页，并把 HTML 提取成 Markdown 正文（最多 10 万字符，长页面按 10,000 字符分段返回，模型可以继续读取）。无需额外配置。</span></div>` +
-      `<div class="hint">出于安全考虑，不接受本机 / 内网地址；需要登录或付费墙的页面无法读取。</div>` +
+      `<div class="ws-note-block">${icon('globe', 15)}<span>与原版 APP 的 kelivo_fetch 保持一致：支持 GET / POST、自定义 Headers 与 Body、max_length（默认 5,000，最大 20,000）、start_index 续读与 raw 原文；HTML 会压缩为 Markdown 正文。无需额外配置。</span></div>` +
+      `<div class="hint">与原版一样只读取对话中出现过的 URL；需要登录或付费墙的页面无法读取。请求由 WebUI 服务端发出，因此受服务器所在网络环境限制。</div>` +
       `</div>`;
 
     return (
@@ -3938,12 +4142,12 @@
       seg('ws-mode', 'fetch', fetchMode, 'local', '本地抓取') +
       seg('ws-mode', 'fetch', fetchMode, 'cloud', '云端处理') +
       `</div></div>` +
-      `<div class="ws-mode-desc">${fetchMode === 'local' ? '本地抓取：WebUI 服务端请求网页并提取正文，通过 fetch_url 工具交给模型。' : '云端处理：请求里附带供应商原生的抓取工具，由模型在云端读取网页。'}</div>` +
+      `<div class="ws-mode-desc">${fetchMode === 'local' ? '本地抓取：WebUI 服务端按原版 kelivo_fetch 协议抓取网页并返回文本，工具名、参数与返回内容与 APP 端一致。' : '云端处理：请求里附带供应商原生的抓取工具，由模型在云端读取网页。'}</div>` +
       (fetchMode === 'local' ? fetchLocal : fetchCloud) +
       `</div>` +
       `</div>` +
 
-      `<div class="ws-tip">${icon('info', 15)}<span>抓取工具仅在 Web Search 或 Web Fetch 开启时可用；只读取对话中出现的链接。修改会立即作用于下一次回复。</span></div>`
+      `<div class="ws-tip">${icon('info', 15)}<span>抓取工具使用原版名称 kelivo_fetch，仅在 Web Fetch 开启时可用；只读取对话中出现的链接。修改会立即作用于下一次回复。</span></div>`
     );
   }
 
@@ -4417,8 +4621,8 @@
       `<section><h4>记忆类型</h4><p><b>身份</b>：关于用户是谁的稳定事实；<b>工作流</b>：用户习惯的做事方式；<b>语气</b>：偏好的交流风格；<b>指令</b>：希望助手长期遵守的要求。</p></section>` +
       `<section><h4>全局与助手范围</h4><p><b>全局</b>记忆对所有助手生效；<b>仅本助手</b>的记忆只在对应助手的话题里生效。</p></section>` +
       `<section><h4>记忆如何注入</h4><p>开启助手的长期记忆后，WebUI 会把用户画像与当前生效的记忆按类型整理成 &lt;user_profile&gt; / &lt;user_memory&gt; 区块附在系统提示词后面，并受「每类注入条数」限制。</p></section>` +
-      `<section><h4>主动记忆工具</h4><p>开启长期记忆后，支持函数调用的模型还会获得 memory_recall 与 memory_update 工具：可检索注入范围之外的记忆，并在合适时新增、更新或删除长期记忆。新记忆默认仅属于当前助手，只有明确要求所有助手记住时才会保存为全局记忆。</p></section>` +
-      `<section><h4>后台整理</h4><p>原版 Kelivo 可以在对话后自动调用记忆模型判断、提取、去重并提炼画像；WebUI 不运行独立的后台整理任务，由当前对话模型通过记忆工具按需整理。</p></section>` +
+      `<section><h4>原生记忆工具</h4><p>与原版 APP 保持一致：开启长期记忆后，支持函数调用的模型会获得 memory_read、memory_search_profile、memory_update、memory_edit、memory_delete、update_user_profile；开启「允许回忆过去对话」还会获得 chat_search。使用旧版记忆模式时则提供 create_memory、edit_memory、delete_memory。工具名称、参数、返回 JSON 与使用规则均对齐原版。</p></section>` +
+      `<section><h4>后台整理</h4><p>原版 Kelivo 可以在对话后自动调用记忆模型判断、提取、去重并提炼画像；WebUI 不运行独立的后台自动整理任务，但 memory_update 会像原版一样调用已配置的记忆模型执行 Smart Add 去重（未配置时退化为精确重复 SKIP / 新增 NEW）。</p></section>` +
       `<section><h4>常见问题</h4><p><b>为什么没记住？</b>请确认当前助手开启了「使用长期记忆」，并检查记忆范围是否属于该助手或全局。开启「使用旧版记忆」后改为只使用助手的旧版记忆列表。</p></section>` +
       `</div></div></div>`
     );
@@ -4939,24 +5143,59 @@
   }
 
   function asstMemoryHtml(a) {
-    const list = (a.memories || [])
-      .map(
-        (m, i) =>
-          `<div class="mem-item">` +
-          `<div class="mem-text">${esc(m.content || '')}</div>` +
-          `<div class="mem-actions">` +
-          `<button class="icon-btn" type="button" data-action="asst-edit-memory" data-index="${i}" data-id="${a.id}" title="编辑">${icon('pencil', 15)}</button>` +
-          `<button class="icon-btn" type="button" data-action="asst-del-memory" data-index="${i}" data-id="${a.id}" title="删除">${icon('trash', 15)}</button>` +
-          `</div>` +
-          `</div>`
-      )
-      .join('');
-    const count = (a.memories || []).length;
-    const sub = a.memoryEnabled ? (count ? `共 ${count} 条记忆；自动注入，模型也可主动检索和更新` : '模型可通过记忆工具主动检索和更新') : '该助手未启用长期记忆';
+    const mcfg = memCfg();
+    const legacy = !!mcfg.legacyMode;
+    let list = '';
+    let count = 0;
+    if (legacy) {
+      const legacyList = (a.memories || []).filter((m) => m && String(m.content || '').trim());
+      count = legacyList.length;
+      list = legacyList
+        .map(
+          (m, i) =>
+            `<div class="mem-item">` +
+            `<div class="mem-text">${esc(m.content || '')}</div>` +
+            `<div class="mem-actions">` +
+            `<button class="icon-btn" type="button" data-action="asst-edit-memory" data-index="${i}" data-id="${a.id}" title="编辑">${icon('pencil', 15)}</button>` +
+            `<button class="icon-btn" type="button" data-action="asst-del-memory" data-index="${i}" data-id="${a.id}" title="删除">${icon('trash', 15)}</button>` +
+            `</div>` +
+            `</div>`
+        )
+        .join('');
+    } else {
+      const visible = state.memoryEntries
+        .filter((m) => m && m.status === 'active' && String(m.content || '').trim() && (m.scope === 'global' || (m.scope === 'assistant' && String(m.assistantId) === String(a.id))))
+        .sort((x, y) => (Number(y.updatedAt) || 0) - (Number(x.updatedAt) || 0));
+      count = visible.length;
+      list = visible
+        .map(
+          (m) =>
+            `<div class="mem-item">` +
+            `<div class="mem-text"><span class="mem-type-tag t-${esc(m.type || 'identity')}">${esc(memTypeLabel(m.type))}</span> ${esc(m.content || '')}</div>` +
+            `</div>`
+        )
+        .join('');
+    }
+    const sub = a.memoryEnabled
+      ? (count ? `共 ${count} 条记忆；自动注入，模型也可主动检索和更新` : '模型可通过记忆工具主动检索和更新')
+      : '该助手未启用长期记忆';
+    const scope = MEMORY_WRITE_SCOPES.includes(a.memoryWriteScope) ? a.memoryWriteScope : 'alwaysGlobal';
+    const scopeLabel = MEMORY_SCOPE_LABELS[scope] || MEMORY_SCOPE_LABELS.alwaysGlobal;
+    const scopeOpts = MEMORY_WRITE_SCOPES.map(
+      (k) => `<option value="${k}"${k === scope ? ' selected' : ''}>${esc(MEMORY_SCOPE_LABELS[k][0])}</option>`
+    ).join('');
+    const actions = legacy
+      ? `<div class="asst-section-actions">` +
+        `<button class="text-btn" type="button" data-action="asst-memory-organize" data-id="${a.id}">${icon('sparkles', 15)} 整理记忆</button>` +
+        `<button class="text-btn" type="button" data-action="asst-add-memory" data-id="${a.id}">${icon('plus', 15)} 添加记忆</button>` +
+        `</div>`
+      : '';
     return (
       `<div class="asst-card">` +
-      `<div class="asst-row"><span class="asst-row-ic">${icon('brain', 20)}</span><span class="asst-row-main"><span class="asst-row-title">使用长期记忆</span><span class="asst-row-desc">自动注入已有记忆，并允许模型主动检索、新增或更新记忆。</span></span><span class="asst-info-ic" title="开启后，记忆会加入系统提示词，并注册 memory_recall / memory_update 工具">${icon('info', 15)}</span>${sw(!!a.memoryEnabled, `data-action="asst-toggle" data-field="memoryEnabled" data-id="${a.id}"`)}</div>` +
-      `<div class="asst-row"><span class="asst-row-ic">${icon('clock', 20)}</span><span class="asst-row-main"><span class="asst-row-title">允许回忆过去对话</span><span class="asst-row-desc">允许助手按需搜索并引用以前的对话内容。</span></span><span class="asst-info-ic" title="WebUI 暂未实现自动回忆，仅保存开关">${icon('info', 15)}</span>${sw(!!a.memoryRecall, `data-action="asst-toggle" data-field="memoryRecall" data-id="${a.id}"`)}</div>` +
+      `<div class="asst-row"><span class="asst-row-ic">${icon('brain', 20)}</span><span class="asst-row-main"><span class="asst-row-title">使用长期记忆</span><span class="asst-row-desc">自动注入已有记忆，并允许模型主动检索、新增或更新记忆。</span></span><span class="asst-info-ic" title="开启后注入原版记忆规则，并注册 memory_read / memory_search_profile / memory_update / memory_edit / memory_delete / update_user_profile 工具">${icon('info', 15)}</span>${sw(!!a.memoryEnabled, `data-action="asst-toggle" data-field="memoryEnabled" data-id="${a.id}"`)}</div>` +
+      `<div class="asst-row"><span class="asst-row-ic">${icon('clock', 20)}</span><span class="asst-row-main"><span class="asst-row-title">允许回忆过去对话</span><span class="asst-row-desc">允许助手通过 chat_search 按关键词搜索并引用以前的对话内容。</span></span><span class="asst-info-ic" title="与原版一致：开启后注册 chat_search 工具并注入对应规则">${icon('info', 15)}</span>${sw(!!a.memoryRecall, `data-action="asst-toggle" data-field="memoryRecall" data-id="${a.id}"`)}</div>` +
+      `<div class="asst-row"><span class="asst-row-ic">${icon('globe', 20)}</span><span class="asst-row-main"><span class="asst-row-title">记忆写入范围</span><span class="asst-row-desc">${esc(scopeLabel[1])}</span></span>` +
+      `<select class="form-input asst-memory-scope" data-asst-memory-scope="1" data-id="${a.id}" style="width:auto;max-width:190px;padding:6px 10px;font-size:13px" aria-label="记忆写入范围">${scopeOpts}</select></div>` +
       `</div>` +
       `<button class="asst-card asst-link-card" type="button" data-action="asst-memory-settings">` +
       `<span class="asst-link-badge">${icon('brain', 18)}</span>` +
@@ -4964,13 +5203,10 @@
       icon('chevron-right', 18) +
       `</button>` +
       `<div class="asst-section-head asst-mt">` +
-      `<div><div class="asst-field-label">本助手可见的记忆</div><div class="asst-muted">${esc(sub)}</div></div>` +
-      `<div class="asst-section-actions">` +
-      `<button class="text-btn" type="button" data-action="asst-memory-organize" data-id="${a.id}">${icon('sparkles', 15)} 整理记忆</button>` +
-      `<button class="text-btn" type="button" data-action="asst-add-memory" data-id="${a.id}">${icon('plus', 15)} 添加记忆</button>` +
+      `<div><div class="asst-field-label">${legacy ? '本助手的旧版记忆' : '本助手可见的记忆'}</div><div class="asst-muted">${esc(sub)}</div></div>` +
+      actions +
       `</div>` +
-      `</div>` +
-      (list ? `<div class="mem-list">${list}</div>` : `<div class="asst-muted">暂无记忆</div>`)
+      (list ? `<div class="mem-list">${list}</div>` : `<div class="asst-muted">${legacy ? '暂无旧版记忆' : '暂无记忆'}</div>`)
     );
   }
 
@@ -4992,7 +5228,7 @@
     ).join('');
     return (
       `<div class="asst-card">${rows}</div>` +
-      `<div class="asst-footnote">提示：在当前 WebUI 中，「时间信息」会实际生效（自动把当前时间注入系统提示词）；Web Search 与 Web Fetch 统一在「设置 → 网页搜索」中管理，不在本地工具列表里；其余开关会被保存，但暂未实现对应的工具能力。</div>`
+      `<div class="asst-footnote">提示：在当前 WebUI 中，「时间信息」会实际生效（自动把当前时间注入系统提示词）；Web Search、Web Fetch 与记忆工具统一按原版工具协议接入，不在本地工具列表里；其余设备类开关会被保存，但暂未实现对应的工具能力。</div>`
     );
   }
 
@@ -6210,7 +6446,7 @@
         break;
       }
       case 'asst-memory-settings':
-        toast('WebUI 使用内置记忆方式：开启「使用长期记忆」后，下方记忆会加入系统提示词。');
+        toast('可在「设置 → 记忆」调整记忆模式、模型、提示词与原生记忆工具。');
         break;
       case 'asst-add-memory': {
         const a = findAssistant(t.dataset.id);
@@ -6772,6 +7008,16 @@
 
   document.addEventListener('change', (e) => {
     const t = e.target;
+    if (t.dataset && t.dataset.asstMemoryScope) {
+      const a = findAssistant(t.dataset.id);
+      if (a) {
+        a.memoryWriteScope = MEMORY_WRITE_SCOPES.includes(t.value) ? t.value : 'alwaysGlobal';
+        a.updatedAt = Date.now();
+        saveSoon(200);
+        renderAssistantDetail();
+      }
+      return;
+    }
     if (t.dataset && t.dataset.wsNum === 'resultSize') {
       const cfg = webSearchCfg();
       let v = Math.round(Number(t.value));

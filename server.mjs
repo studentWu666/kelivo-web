@@ -32,13 +32,7 @@ import {
   executeWebTool,
   testLocalSearch,
 } from './web-tools.mjs';
-import {
-  MEMORY_RECALL_TOOL_NAME,
-  MEMORY_SYSTEM_PROMPT,
-  createMemoryPlan,
-  isMemoryToolName,
-  isMemoryToolPlan,
-} from './memory-tools.mjs';
+import { createMemoryPlan, isMemoryToolName } from './memory-tools.mjs';
 
 // import.meta.url is not always available outside Node (e.g. Workers runtime);
 // the cloud adapters never touch the filesystem, so a fallback directory is fine.
@@ -758,7 +752,7 @@ export async function streamGemini(payload, write, signal) {
 const MAX_TOOL_ROUNDS = 8;
 
 export function planIsActive(plan) {
-  return !!(plan && (plan.search || plan.fetch || isMemoryToolPlan(plan)));
+  return !!(plan && (plan.search || plan.fetch || plan.memory));
 }
 
 function usageAdd(totals, ev) {
@@ -783,25 +777,40 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
   const tool = memory ? plan.memory : name === SEARCH_TOOL_NAME ? plan.search : name === FETCH_TOOL_NAME ? plan.fetch : null;
   const input = memory
     ? {
-      action: String(args.action || (name === MEMORY_RECALL_TOOL_NAME ? 'recall' : '')),
+      id: String(args.id || args.entry_id || ''),
       entry_id: String(args.entry_id || ''),
+      action: String(args.action || ''),
       query: String(args.query || ''),
       content: String(args.content || ''),
       type: String(args.type || ''),
       scope: String(args.scope || ''),
+      include_archived: args.include_archived === true,
+      limit: Number.isFinite(Number(args.limit)) ? Number(args.limit) : null,
+      offset: Number.isFinite(Number(args.offset)) ? Number(args.offset) : null,
+      conversation_id: String(args.conversation_id || ''),
+      fields: Array.isArray(args.fields)
+        ? args.fields.map((f) => ({ key: String((f && f.key) || ''), value: String((f && f.value) || '') }))
+        : [],
     }
     : name === SEARCH_TOOL_NAME
       ? { query: String(args.query == null ? '' : args.query) }
-      : { url: String(args.url == null ? '' : args.url), start_index: Number.isFinite(Number(args.start_index)) ? Math.max(0, Math.floor(Number(args.start_index))) : 0 };
+      : {
+        url: String(args.url == null ? '' : args.url),
+        method: String(args.method || 'GET'),
+        max_length: Number.isFinite(Number(args.max_length)) ? Number(args.max_length) : null,
+        start_index: Number.isFinite(Number(args.start_index)) ? Math.max(0, Math.floor(Number(args.start_index))) : 0,
+        raw: args.raw === true,
+      };
   write({ type: 'tool_start', id: callId, name, via: tool ? tool.via : '', label: tool ? tool.label : '', input });
   let res;
   try {
-    res = memory ? await plan.memory.run(name, args) : await executeWebTool(plan, name, args, signal);
+    res = memory ? await plan.memory.run(name, args, signal) : await executeWebTool(plan, name, args, signal);
   } catch (err) {
     const msg = String((err && err.message) || err);
-    res = { ok: false, error: msg, content: JSON.stringify({ error: msg }) };
+    res = { ok: false, error: msg, content: msg };
   }
   const ev = { type: 'tool_end', id: callId, name, ok: !!res.ok, summary: res.summary || '', error: res.error || '' };
+  if (res.action) ev.action = res.action;
   if (res.items) ev.items = res.items;
   if (res.itemCount != null) ev.itemCount = res.itemCount;
   if (res.title) ev.title = res.title;
@@ -809,9 +818,19 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
   if (res.totalLength != null) ev.totalLength = res.totalLength;
   write(ev);
   if (memory && res.ok && res.changed) {
-    write({ type: 'memory_changed', action: res.action, entry: res.entry || null, deletedId: res.deletedId || '' });
+    write({
+      type: 'memory_changed',
+      action: res.action || '',
+      entry: res.entry || null,
+      archivedEntry: res.archivedEntry || null,
+      archivedId: res.archivedId || '',
+      deletedId: res.deletedId || '',
+      profileUpdated: res.profileUpdated || [],
+      profileCleared: res.profileCleared || [],
+      legacy: res.legacy || null,
+    });
   }
-  return String(res.content || '{}');
+  return String(res.content || '');
 }
 
 function withCitationsPrompt(system, plan) {
@@ -822,11 +841,9 @@ function withCitationsPrompt(system, plan) {
 }
 
 function withToolSystemPrompt(system, plan) {
-  let text = withCitationsPrompt(system, plan);
-  if (isMemoryToolPlan(plan) && !text.includes('<memory_tools>')) {
-    text = [text, MEMORY_SYSTEM_PROMPT].filter(Boolean).join('\n\n');
-  }
-  return text;
+  // The native app injects the memory rules itself; the proxy only adds the
+  // search citation contract when a local search_web tool is active.
+  return withCitationsPrompt(system, plan);
 }
 
 export async function chatOpenAI(payload, write, signal, plan) {
@@ -1212,11 +1229,11 @@ async function handleChat(req, res) {
       }
     }
     const memoryPlan = createMemoryPlan(payload, {
-      load: async () => ({ memoryEntries: (await loadStore()).memoryEntries }),
-      mutate: async (entries) => {
+      mutate: async (fn) => {
         const current = await loadStore();
-        current.memoryEntries = entries;
-        await saveStore(current);
+        const out = await fn(current);
+        if (out && out.save) await saveStore(current);
+        return out;
       },
     });
     if (memoryPlan) plan = plan || { search: null, fetch: null };
@@ -1822,6 +1839,8 @@ async function convertKelivoZipToStore(buf) {
           promptAddTime: a.appendCurrentTimeToUserMessage === true,
           promptIsoTime: a.useIso8601TimeFormat === true,
           memoryEnabled: a.enableMemory === true,
+          memoryRecall: a.allowPastConversationRecall === true,
+          memoryWriteScope: ['alwaysGlobal', 'alwaysAssistant', 'perConversation', 'toolDefaultGlobal', 'toolDefaultAssistant'].includes(a.memoryWriteScope) ? a.memoryWriteScope : 'alwaysGlobal',
           useUserProfile: a.useUserProfile !== false,
           chatTemplate: String(a.messageTemplate || '{{ message }}') || '{{ message }}',
           tools: { time: Array.isArray(a.localToolIds) && a.localToolIds.includes('get_time_info') },
@@ -1955,6 +1974,7 @@ async function convertKelivoZipToStore(buf) {
           id: String(r.id || payload.id || ''),
           scope,
           assistantId: scope === 'assistant' ? String(r.assistant_id || payload.assistantId || '') : '',
+          ...(payload.conversationId ? { conversationId: String(payload.conversationId) } : {}),
           type,
           status,
           content: String(r.content != null ? r.content : payload.content || ''),
@@ -2214,8 +2234,8 @@ function kelivoAssistantPayload(a, providerKeys) {
     autoOrganizeMemory: false,
     memoryOrganizeEveryNTurns: 1,
     memorySmartAddMode: 'batched',
-    memoryWriteScope: 'alwaysGlobal',
-    allowPastConversationRecall: false,
+    memoryWriteScope: ['alwaysGlobal', 'alwaysAssistant', 'perConversation', 'toolDefaultGlobal', 'toolDefaultAssistant'].includes(a.memoryWriteScope) ? a.memoryWriteScope : 'alwaysGlobal',
+    allowPastConversationRecall: !!a.memoryRecall,
     generateConversationSummary: false,
     recentChatsSummaryMessageCount: 5,
     appendCurrentTimeToUserMessage: false,
@@ -2239,6 +2259,7 @@ function kelivoMemoryPayload(m) {
     id: String(m.id),
     scope,
     assistantId: scope === 'assistant' ? aid : null,
+    ...(scope === 'assistant' && m.conversationId ? { conversationId: String(m.conversationId) } : {}),
     type,
     status,
     content: String(m.content || ''),

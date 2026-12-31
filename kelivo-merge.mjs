@@ -425,6 +425,8 @@ function assistantNormFromStore(a, ctx) {
     messageTemplate: String(a.chatTemplate || '{{ message }}') || '{{ message }}',
     enableMemory: a.memoryEnabled === true,
     useUserProfile: a.useUserProfile !== false,
+    memoryWriteScope: ['alwaysGlobal', 'alwaysAssistant', 'perConversation', 'toolDefaultGlobal', 'toolDefaultAssistant'].includes(a.memoryWriteScope) ? a.memoryWriteScope : 'alwaysGlobal',
+    allowPastConversationRecall: a.memoryRecall === true,
     appendCurrentTimeToUserMessage: a.promptAddTime === true,
     useIso8601TimeFormat: a.promptIsoTime === true,
     timeTool: !!(a.tools && a.tools.time),
@@ -466,6 +468,8 @@ function assistantNormFromPayload(p, ctx) {
     messageTemplate: String(p.messageTemplate || '{{ message }}') || '{{ message }}',
     enableMemory: p.enableMemory === true,
     useUserProfile: p.useUserProfile !== false,
+    memoryWriteScope: ['alwaysGlobal', 'alwaysAssistant', 'perConversation', 'toolDefaultGlobal', 'toolDefaultAssistant'].includes(p.memoryWriteScope) ? p.memoryWriteScope : 'alwaysGlobal',
+    allowPastConversationRecall: p.allowPastConversationRecall === true,
     appendCurrentTimeToUserMessage: p.appendCurrentTimeToUserMessage === true,
     useIso8601TimeFormat: p.useIso8601TimeFormat === true,
     timeTool: Array.isArray(p.localToolIds) && p.localToolIds.includes('get_time_info'),
@@ -556,6 +560,8 @@ function buildAssistantPayload(a, existing) {
   base.messageTemplate = String(a.chatTemplate || '{{ message }}') || '{{ message }}';
   base.enableMemory = a.memoryEnabled === true;
   base.useUserProfile = a.useUserProfile !== false;
+  base.memoryWriteScope = ['alwaysGlobal', 'alwaysAssistant', 'perConversation', 'toolDefaultGlobal', 'toolDefaultAssistant'].includes(a.memoryWriteScope) ? a.memoryWriteScope : 'alwaysGlobal';
+  base.allowPastConversationRecall = a.memoryRecall === true;
   base.appendCurrentTimeToUserMessage = a.promptAddTime === true;
   base.useIso8601TimeFormat = a.promptIsoTime === true;
   base.presetMessages = Array.isArray(a.presets) ? a.presets.map((x) => (x && typeof x === 'object' ? { ...x } : x)).filter((x) => x && typeof x === 'object') : [];
@@ -580,6 +586,7 @@ function memoryFromRow(row, payload) {
     id: String(row.id || payload.id || ''),
     scope,
     assistantId: scope === 'assistant' ? String(row.assistant_id || payload.assistantId || '') : '',
+    ...(scope === 'assistant' && payload.conversationId ? { conversationId: String(payload.conversationId) } : {}),
     type,
     status,
     content: String(row.content != null ? row.content : payload.content || ''),
@@ -596,6 +603,7 @@ function normMemory(m) {
     id: String(m.id || ''),
     scope: m.scope === 'assistant' ? 'assistant' : 'global',
     assistantId: m.scope === 'assistant' ? String(m.assistantId || '') : '',
+    conversationId: m.scope === 'assistant' ? String(m.conversationId || '') : '',
     type: ['identity', 'workflow', 'voice', 'instruction'].includes(m.type) ? m.type : 'identity',
     status: m.status === 'archived' ? 'archived' : 'active',
     content: String(m.content || '').trim(),
@@ -617,6 +625,8 @@ function buildMemoryPayload(m, existing) {
   out.id = String(m.id);
   out.scope = scope;
   out.assistantId = aid;
+  if (scope === 'assistant' && m.conversationId) out.conversationId = String(m.conversationId);
+  else delete out.conversationId;
   out.type = type;
   out.status = status;
   out.content = String(m.content || '');

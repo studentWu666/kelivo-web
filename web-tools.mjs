@@ -13,14 +13,22 @@
  *             /v1/tools/fetch cloud APIs.
  */
 import crypto from 'node:crypto';
+import { memoryToolDefinitions, isMemoryToolPlan } from './memory-tools.mjs';
 import {
-  memoryRecallDefinition,
-  memoryUpdateDefinition,
-  isMemoryToolPlan,
-} from './memory-tools.mjs';
+  KELIVO_FETCH_TOOL_NAME,
+  KELIVO_FETCH_DEFAULT_MAX_LENGTH,
+  KELIVO_FETCH_MAX_LENGTH_LIMIT,
+  KELIVO_FETCH_DESCRIPTION,
+  kelivoFetchDefinition,
+  parseKelivoFetchArgs,
+  kelivoBoundText,
+  executeKelivoFetch,
+} from './kelivo-fetch.mjs';
 
 export const SEARCH_TOOL_NAME = 'search_web';
-export const FETCH_TOOL_NAME = 'fetch_url';
+// Native app tool name. FETCH_TOOL_NAME stays as an internal alias so the
+// existing protocol code keeps working with one canonical identifier.
+export const FETCH_TOOL_NAME = KELIVO_FETCH_TOOL_NAME;
 export const SEARCH_PAGE_SIZE = 10000;
 export const WEB_FETCH_MAX_LENGTH = 100000;
 const FETCH_MAX_BYTES = 4 * 1024 * 1024;
@@ -61,19 +69,9 @@ Response format:
 - items[]: search results, each with index (result number), id (short unique id), title, url, text
 - answer: an optional pre-synthesized answer (may be absent)
 
-Cite supporting results with [cite:id] using the exact id from the tool result.`;
+Cite: append [cite:id] immediately after each statement a result supports, using that result's exact \`id\` field.`;
 
-export const FETCH_TOOL_DESCRIPTION = `Read a web page and return its main content as Markdown.
-
-Use this when:
-- A search_web result looks relevant but its snippet is not enough
-- The user shares a URL and asks about its content
-
-Only fetch URLs that appear in the conversation: given by the user or returned by search_web. Pages behind logins or paywalls cannot be read.
-
-Long pages come back in parts. When the response has \`next_start_index\`, call again with that value as \`start_index\` to keep reading.
-
-Response format: url, title, content, total_length, and next_start_index when more content remains.`;
+export const FETCH_TOOL_DESCRIPTION = KELIVO_FETCH_DESCRIPTION;
 
 export function searchToolDefinition() {
   return {
@@ -93,26 +91,7 @@ export function searchToolDefinition() {
 }
 
 export function fetchToolDefinition() {
-  return {
-    type: 'function',
-    function: {
-      name: FETCH_TOOL_NAME,
-      description: FETCH_TOOL_DESCRIPTION,
-      parameters: {
-        type: 'object',
-        properties: {
-          url: { type: 'string', description: 'Full http(s) URL, exactly as it appears in the conversation' },
-          start_index: {
-            type: 'integer',
-            description: 'Character offset to continue a long page from',
-            default: 0,
-            minimum: 0,
-          },
-        },
-        required: ['url'],
-      },
-    },
-  };
+  return kelivoFetchDefinition();
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +258,7 @@ export function openAiToolPlan(plan) {
     if (f.mode === 'local' || f.backend === 'deepseek') tools.push(fetchToolDefinition());
     else if (f.native === 'openrouter') tools.push({ type: 'openrouter:web_fetch' });
   }
-  if (isMemoryToolPlan(plan)) tools.push(memoryRecallDefinition(), memoryUpdateDefinition());
+  if (isMemoryToolPlan(plan)) tools.push(...memoryToolDefinitions(plan.memory));
   return { tools, bodyExtra };
 }
 
@@ -310,7 +289,7 @@ export function anthropicToolPlan(plan) {
     }
   }
   if (isMemoryToolPlan(plan)) {
-    for (const def of [memoryRecallDefinition(), memoryUpdateDefinition()]) {
+    for (const def of memoryToolDefinitions(plan.memory)) {
       tools.push({ name: def.function.name, description: def.function.description, input_schema: def.function.parameters });
     }
   }
@@ -356,7 +335,7 @@ export function geminiToolPlan(plan) {
     }
   }
   if (isMemoryToolPlan(plan)) {
-    for (const def of [memoryRecallDefinition(), memoryUpdateDefinition()]) {
+    for (const def of memoryToolDefinitions(plan.memory)) {
       declarations.push({ name: def.function.name, description: def.function.description, parameters: def.function.parameters });
     }
   }
@@ -385,11 +364,8 @@ function normalizeUrl(raw) {
     u = u.slice(1, -1).trim();
   }
   if (u.startsWith('//')) return `https:${u}`;
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
-    // Relative URLs are useless to the model — leave them as-is rather than
-    // guessing a host.
-    return u;
-  }
+  // Mirrors SearchToolService._normalizeUrl: bare domains default to https.
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) return `https://${u}`;
   return u;
 }
 
@@ -863,23 +839,42 @@ export async function executeWebTool(plan, name, args, signal) {
     }
   }
   if (name === FETCH_TOOL_NAME) {
-    if (!plan.fetch) return { ok: false, error: 'Web Fetch 未启用', content: JSON.stringify({ error: 'Reading web pages is turned off' }) };
-    const rawUrl = String(a.url == null ? '' : a.url).trim();
-    const startIndex = Number.isFinite(Number(a.start_index)) ? Math.max(0, Math.floor(Number(a.start_index))) : 0;
+    if (!plan.fetch) {
+      const msg = 'Web Fetch is not enabled';
+      return { ok: false, error: msg, content: `Invalid argument(s): ${msg}` };
+    }
+    const isCloudDeepseek = plan.fetch.mode === 'cloud' && plan.fetch.backend === 'deepseek';
+    if (!isCloudDeepseek) {
+      // Native @kelivo/fetch protocol: exact parameters, output text and errors.
+      return executeKelivoFetch(a, signal);
+    }
+    // DeepSeek's cloud fetch API only accepts a URL. Keep the same tool name
+    // and schema, and apply the same bounded-text envelope afterwards.
+    let payload;
     try {
-      const page = await fetchPageForPlan(plan, rawUrl, signal);
-      const win = windowPage(page.url || rawUrl, page.title || '', page.content, startIndex);
-      return {
-        ok: true,
-        content: JSON.stringify(win),
-        summary: page.title ? page.title.slice(0, 80) : `${page.content.length} 字符`,
-        title: page.title || '',
-        url: page.url || rawUrl,
-        totalLength: page.content.length,
-      };
+      payload = parseKelivoFetchArgs(a);
     } catch (err) {
       const msg = String((err && err.message) || err);
-      return { ok: false, error: msg, content: JSON.stringify({ error: `Fetch failed: ${msg}` }), url: rawUrl };
+      return { ok: false, error: msg, content: `Invalid argument(s): ${msg}` };
+    }
+    if (payload.method !== 'GET') {
+      const msg = 'DeepSeek cloud fetch only supports GET requests';
+      return { ok: false, error: msg, content: `Invalid argument(s): ${msg}` };
+    }
+    try {
+      const page = await fetchPageForPlan(plan, payload.url, signal);
+      const text = String(page.content || '');
+      const bounded = kelivoBoundText(text, payload);
+      return {
+        ok: true,
+        content: bounded,
+        summary: text.length > payload.maxLength ? `${text.length} 字符 · 已截取 ${payload.maxLength}` : `${text.length} 字符`,
+        url: page.url || payload.url,
+        totalLength: text.length,
+      };
+    } catch (err) {
+      const msg = `Failed to fetch ${payload.url}: ${String((err && err.message) || err)}`;
+      return { ok: false, error: msg, content: `Exception: ${msg}`, url: payload.url };
     }
   }
   return { ok: false, error: `未知工具：${name}`, content: JSON.stringify({ error: `Unknown tool: ${name}` }) };
