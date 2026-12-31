@@ -1,7 +1,7 @@
 # Kelivo WebUI
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2FstudentWu666%2Fkelivo-web)
-[![Deploy to EdgeOne Makers](https://img.shields.io/badge/Deploy%20to-EdgeOne%20Makers-0052d9?logo=tencentcloud&logoColor=white)](https://edgeone.ai/makers/new?repository-url=https%3A%2F%2Fgithub.com%2FstudentWu666%2Fkelivo-web&project-name=kelivo-web)
+[![Deploy to EdgeOne Makers](https://img.shields.io/badge/Deploy%20to-EdgeOne%20Makers-0052d9?logo=tencentcloud&logoColor=white)](https://edgeone.ai/makers/new?repository-url=https%3A%2F%2Fgithub.com%2FstudentWu666%2Fkelivo-web&project-name=kelivo-web)人工添加：目前worker和maker上部署暂无法使用
 
 一个在浏览器里本地运行的 [Kelivo](https://github.com/Chevey339/kelivo) 网页复刻版——沿用同一套视觉语言（Material 3、默认靛蓝 `#4D5C92` 配色、三环 Logo、「深度思考」卡片、大圆角输入框），用零依赖的 Node.js + 原生前端实现，而且**真的能用**：填上你自己的 API Key 就能流式聊天。
 
