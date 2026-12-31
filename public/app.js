@@ -2541,6 +2541,7 @@
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
+      let sawDone = false;
       for (;;) {
         const chunk = await reader.read();
         if (chunk.done) break;
@@ -2618,8 +2619,17 @@
             am.usage = u;
           } else if (ev.type === 'error') {
             throw new Error(ev.message || 'Upstream error');
+          } else if (ev.type === 'done') {
+            sawDone = true;
           }
         }
+      }
+      if (!sawDone && !signal.aborted) {
+        throw new Error(
+          state.cloud
+            ? '连接提前中断：回复可能不完整。云端部署平台可能达到了单次请求运行时长上限（EdgeOne Makers 默认 30 秒，本项目已在 edgeone.json 设为 120 秒上限）；超长回复请在本地运行或改用 Cloudflare 部署。'
+            : '连接提前中断：回复可能不完整（服务端或反向代理在回复结束前关闭了连接）。'
+        );
       }
     } catch (err) {
       if (!signal.aborted) {

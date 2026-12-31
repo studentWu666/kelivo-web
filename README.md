@@ -19,7 +19,9 @@
 - 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store` 与本地版行为一致（包括三种协议的流式聊天与 Web Search / Web Fetch 工具循环）
 - 云端版把数据存在平台存储里，换设备打开同一个地址即可继续使用；**设置页的「数据备份」会改为云端说明**——原版 Kelivo ZIP 备份的导入 / 导出与 WebDAV 备份依赖本机文件系统与 SQLite，只在本地 `node server.mjs` 运行时可用
 - Cloudflare KV 在 `wrangler.jsonc` 里只写了绑定名，首次部署时 Wrangler 会自动创建命名空间（Beta 自动预置）；也可以自己在控制台创建后把 `id` 填进去
-- EdgeOne Makers 的云函数请求体上限 6 MB、单次执行 120 秒：对话历史特别大或单次回复很久时可能触到限制
+- **EdgeOne Makers 的函数超时（SSE 长连接）**：Cloud Functions 默认单次请求最长只能跑 **30 秒**，超时会被平台直接掐断 SSE 连接（表现为回复到一半停住或空回复）。`edgeone.json` 里已设置 `cloudFunctions.nodejs.maxDuration: 120`（免费版上限 120 秒，专业版可到 900 秒），单次回复 / 多轮工具循环最长约 2 分钟；超过仍会被平台中断，此时前端会提示「连接提前中断」而不再静默空白。需要更长回复时请用本地版、Cloudflare，或升级后调高 `maxDuration`
+- SSE 流式本身在 EdgeOne Makers 上可用（实测逐块到达、40 秒静默不断线）；服务端每 10 秒发一条 `: keep-alive` SSE 注释心跳，避免模型长时间思考或抓取网页时被中间代理误判为空闲连接
+- EdgeOne Makers 的云函数请求体上限 6 MB：对话历史特别大时可能触到限制
 - ⚠️ 云端版是给个人自用的：没有登录与多用户隔离，**所有能打开这个地址的人都共用同一份数据**（包括你填的 API 密钥，平台存储里是明文）。请勿把公开地址发给不信任的人，或在里面保存敏感信息
 
 也可以在本地验证云端适配：
@@ -190,7 +192,7 @@ kelivo-web/
 ├─ cloud/edgeone-fetch.mjs # EdgeOne Node 运行时的 fetch 兼容层（基于 node:https，绕开平台出网代理占位符问题）
 ├─ cloud-functions/        # EdgeOne Makers 云函数目录（每个接口一个文件：api/chat.js、api/store.js、api/models.js…，使用 Blob 存储）
 ├─ wrangler.jsonc          # Cloudflare Workers 配置（静态资源 public/、nodejs_compat、KELIVO_KV 自动预置）
-├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数）
+├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数、maxDuration 120 秒）
 ├─ kelivo-merge.mjs        # 以 data/kelivo-source.zip 为底的差异合并导出（保留附件与原版专属数据）
 ├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、本地抓取、云端原生工具与执行器
 ├─ kelivo-schema.sql       # 原版 Kelivo 数据库（schema v9）的建表/索引/触发器语句，导出 ZIP 时用于建库

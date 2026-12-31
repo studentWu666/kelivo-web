@@ -1030,6 +1030,10 @@ async function handleChat(req, res) {
   const write = (obj) => {
     if (!res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`);
   };
+  // SSE comment heartbeat for long silent stretches (thinking, slow tools).
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(': keep-alive\n\n');
+  }, 10000);
   const controller = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) controller.abort();
@@ -1045,6 +1049,7 @@ async function handleChat(req, res) {
         if (err instanceof WebToolError) {
           write({ type: 'error', message: err.message });
           write({ type: 'done' });
+          clearInterval(heartbeat);
           res.end();
           return;
         }
@@ -1071,6 +1076,7 @@ async function handleChat(req, res) {
       write({ type: 'error', message: String((err && err.message) || err) });
     }
   }
+  clearInterval(heartbeat);
   res.end();
 }
 

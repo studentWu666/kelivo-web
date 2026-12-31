@@ -4,6 +4,7 @@
   "nodeVersion": "20.18.0",
   "cloudFunctions": {
     "nodejs": {
+      "maxDuration": 120,
       "includeFiles": ["cloud/**", "server.mjs", "web-tools.mjs", "kelivo-merge.mjs", "public/**"]
     }
   }

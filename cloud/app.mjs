@@ -104,14 +104,19 @@ async function handleChat(request) {
       controller.abort();
     },
   });
-  const write = (obj) => {
+  const writeRaw = (text) => {
     if (closed || !ctrl) return;
     try {
-      ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      ctrl.enqueue(encoder.encode(text));
     } catch {
       /* stream already closed */
     }
   };
+  const write = (obj) => writeRaw(`data: ${JSON.stringify(obj)}\n\n`);
+  // SSE comment heartbeat: keeps the connection alive (and lets clients/proxies
+  // tell a live stream from a dead one) during long silent stretches such as
+  // reasoning models before their first token, slow web fetches, or tool rounds.
+  const heartbeat = setInterval(() => writeRaw(': keep-alive\n\n'), 10000);
   try {
     if (request.signal) request.signal.addEventListener('abort', () => controller.abort(), { once: true });
   } catch {
@@ -154,6 +159,7 @@ async function handleChat(request) {
         write({ type: 'error', message: errorText(err) });
       }
     } finally {
+      clearInterval(heartbeat);
       if (!closed) {
         closed = true;
         try {
