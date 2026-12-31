@@ -27,6 +27,7 @@ import {
   isValidImageId,
 } from '../server.mjs';
 import { WebToolError, planWebTools, testLocalSearch } from '../web-tools.mjs';
+import { createMemoryPlan } from '../memory-tools.mjs';
 
 const VERSION = '1.0.0';
 
@@ -146,6 +147,16 @@ async function handleChat(request, storage) {
           throw err;
         }
       }
+      const memoryPlan = createMemoryPlan(payload, {
+        load: async () => normalizeStore(await storage.get()),
+        mutate: async (entries) => {
+          const current = normalizeStore(await storage.get());
+          current.memoryEntries = entries;
+          await storage.set(JSON.stringify(current));
+        },
+      });
+      if (memoryPlan) plan = plan || { search: null, fetch: null };
+      if (memoryPlan) plan.memory = memoryPlan;
       const active = planIsActive(plan);
       if (type === 'anthropic') {
         if (active) await chatAnthropic(payload, write, controller.signal, plan);

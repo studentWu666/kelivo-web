@@ -32,6 +32,13 @@ import {
   executeWebTool,
   testLocalSearch,
 } from './web-tools.mjs';
+import {
+  MEMORY_RECALL_TOOL_NAME,
+  MEMORY_SYSTEM_PROMPT,
+  createMemoryPlan,
+  isMemoryToolName,
+  isMemoryToolPlan,
+} from './memory-tools.mjs';
 
 // import.meta.url is not always available outside Node (e.g. Workers runtime);
 // the cloud adapters never touch the filesystem, so a fallback directory is fine.
@@ -313,16 +320,18 @@ function cleanHeaders(obj) {
 
 let writeChain = Promise.resolve();
 function saveStore(data) {
-  // Serialize writes so rapid saves never interleave.
-  writeChain = writeChain.then(async () => {
+  // Serialize writes so rapid saves never interleave. A failed write must not
+  // poison the chain and block every later save.
+  const task = writeChain.catch(() => {}).then(async () => {
     await fsp.mkdir(DATA_DIR, { recursive: true });
     const tmp = `${STORE_FILE}.${process.pid}.tmp`;
     await fsp.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
     await fsp.rename(tmp, STORE_FILE);
-  }).catch((err) => {
+  });
+  writeChain = task.catch((err) => {
     console.error('[store] write failed:', err.message);
   });
-  return writeChain;
+  return task;
 }
 
 // ---------------------------------------------------------------------------
@@ -749,7 +758,7 @@ export async function streamGemini(payload, write, signal) {
 const MAX_TOOL_ROUNDS = 8;
 
 export function planIsActive(plan) {
-  return !!(plan && (plan.search || plan.fetch));
+  return !!(plan && (plan.search || plan.fetch || isMemoryToolPlan(plan)));
 }
 
 function usageAdd(totals, ev) {
@@ -770,14 +779,24 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
     try { args = JSON.parse(args || '{}'); } catch { args = {}; }
   }
   if (!args || typeof args !== 'object') args = {};
-  const tool = name === SEARCH_TOOL_NAME ? plan.search : name === FETCH_TOOL_NAME ? plan.fetch : null;
-  const input = name === SEARCH_TOOL_NAME
-    ? { query: String(args.query == null ? '' : args.query) }
-    : { url: String(args.url == null ? '' : args.url), start_index: Number.isFinite(Number(args.start_index)) ? Math.max(0, Math.floor(Number(args.start_index))) : 0 };
+  const memory = isMemoryToolName(name);
+  const tool = memory ? plan.memory : name === SEARCH_TOOL_NAME ? plan.search : name === FETCH_TOOL_NAME ? plan.fetch : null;
+  const input = memory
+    ? {
+      action: String(args.action || (name === MEMORY_RECALL_TOOL_NAME ? 'recall' : '')),
+      entry_id: String(args.entry_id || ''),
+      query: String(args.query || ''),
+      content: String(args.content || ''),
+      type: String(args.type || ''),
+      scope: String(args.scope || ''),
+    }
+    : name === SEARCH_TOOL_NAME
+      ? { query: String(args.query == null ? '' : args.query) }
+      : { url: String(args.url == null ? '' : args.url), start_index: Number.isFinite(Number(args.start_index)) ? Math.max(0, Math.floor(Number(args.start_index))) : 0 };
   write({ type: 'tool_start', id: callId, name, via: tool ? tool.via : '', label: tool ? tool.label : '', input });
   let res;
   try {
-    res = await executeWebTool(plan, name, args, signal);
+    res = memory ? await plan.memory.run(name, args) : await executeWebTool(plan, name, args, signal);
   } catch (err) {
     const msg = String((err && err.message) || err);
     res = { ok: false, error: msg, content: JSON.stringify({ error: msg }) };
@@ -789,6 +808,9 @@ async function executeToolForLoop(plan, write, callId, name, rawArgs, signal) {
   if (res.url) ev.url = res.url;
   if (res.totalLength != null) ev.totalLength = res.totalLength;
   write(ev);
+  if (memory && res.ok && res.changed) {
+    write({ type: 'memory_changed', action: res.action, entry: res.entry || null, deletedId: res.deletedId || '' });
+  }
   return String(res.content || '{}');
 }
 
@@ -797,6 +819,14 @@ function withCitationsPrompt(system, plan) {
   if (!plan || !needsSearchSystemPrompt(plan)) return raw;
   if (raw.includes('<citations>')) return raw;
   return [raw, SEARCH_SYSTEM_PROMPT].filter(Boolean).join('\n\n');
+}
+
+function withToolSystemPrompt(system, plan) {
+  let text = withCitationsPrompt(system, plan);
+  if (isMemoryToolPlan(plan) && !text.includes('<memory_tools>')) {
+    text = [text, MEMORY_SYSTEM_PROMPT].filter(Boolean).join('\n\n');
+  }
+  return text;
 }
 
 export async function chatOpenAI(payload, write, signal, plan) {
@@ -809,7 +839,7 @@ export async function chatOpenAI(payload, write, signal, plan) {
 
   const toolPlan = openAiToolPlan(plan);
   const hasFunctionTools = isFunctionToolPlan(plan);
-  const sysText = withCitationsPrompt(payload.system, plan);
+  const sysText = withToolSystemPrompt(payload.system, plan);
   const msgs = [];
   if (sysText) msgs.push({ role: 'system', content: sysText });
   msgs.push(...normalizeMessages(payload.messages).map(toOpenAiMessage));
@@ -927,7 +957,7 @@ export async function chatAnthropic(payload, write, signal, plan) {
   const msgs = normalizeMessages(payload.messages).map(toAnthropicMessage);
   if (!msgs.length) throw new Error('没有可发送的消息');
   const toolPlan = anthropicToolPlan(plan);
-  const sysText = withCitationsPrompt(payload.system, plan);
+  const sysText = withToolSystemPrompt(payload.system, plan);
 
   const headers = {
     'Content-Type': 'application/json',
@@ -963,7 +993,7 @@ export async function chatAnthropic(payload, write, signal, plan) {
         if (!b) continue;
         if (b.type === 'text' && b.text) { write({ type: 'delta', text: b.text }); roundContent += b.text; }
         else if (b.type === 'thinking' && b.thinking) write({ type: 'reasoning', text: b.thinking });
-        else if (b.type === 'tool_use' && (b.name === SEARCH_TOOL_NAME || b.name === FETCH_TOOL_NAME)) {
+        else if (b.type === 'tool_use' && (b.name === SEARCH_TOOL_NAME || b.name === FETCH_TOOL_NAME || isMemoryToolName(b.name))) {
           const id = String(b.id || `toolu_${crypto.randomUUID().slice(0, 8)}`);
           const input = b.input && typeof b.input === 'object' ? b.input : {};
           calls.push({ id, name: b.name, args: input, block: { type: 'tool_use', id, name: b.name, input } });
@@ -1009,7 +1039,7 @@ export async function chatAnthropic(payload, write, signal, plan) {
       for (const idx of orderedIdx) {
         const b = blocks.get(idx);
         if (!b || b.type !== 'tool_use') continue;
-        if (b.name !== SEARCH_TOOL_NAME && b.name !== FETCH_TOOL_NAME) continue;
+        if (b.name !== SEARCH_TOOL_NAME && b.name !== FETCH_TOOL_NAME && !isMemoryToolName(b.name)) continue;
         let input = {};
         if (b.inputJson) {
           try { input = JSON.parse(b.inputJson); } catch { input = {}; }
@@ -1056,7 +1086,7 @@ export async function chatGemini(payload, write, signal, plan) {
   if (!msgs.length) throw new Error('没有可发送的消息');
   const contents = toGeminiContents(msgs);
   const toolPlan = geminiToolPlan(plan);
-  const sysText = withCitationsPrompt(payload.system, plan);
+  const sysText = withToolSystemPrompt(payload.system, plan);
   const generationConfig = {};
   if (typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)) generationConfig.temperature = payload.temperature;
   if (typeof payload.topP === 'number' && Number.isFinite(payload.topP)) generationConfig.topP = payload.topP;
@@ -1091,7 +1121,7 @@ export async function chatGemini(payload, write, signal, plan) {
           const clone = { functionCall: { name: fc.name, args: fc.args || {} } };
           if (part.thoughtSignature) clone.thoughtSignature = part.thoughtSignature;
           respParts.push(clone);
-          if (fc.name === SEARCH_TOOL_NAME || fc.name === FETCH_TOOL_NAME) {
+          if (fc.name === SEARCH_TOOL_NAME || fc.name === FETCH_TOOL_NAME || isMemoryToolName(fc.name)) {
             calls.push({ id: `call_${crypto.randomUUID().slice(0, 8)}`, name: fc.name, args: fc.args && typeof fc.args === 'object' ? fc.args : {} });
           }
         }
@@ -1181,6 +1211,16 @@ async function handleChat(req, res) {
         throw err;
       }
     }
+    const memoryPlan = createMemoryPlan(payload, {
+      load: async () => ({ memoryEntries: (await loadStore()).memoryEntries }),
+      mutate: async (entries) => {
+        const current = await loadStore();
+        current.memoryEntries = entries;
+        await saveStore(current);
+      },
+    });
+    if (memoryPlan) plan = plan || { search: null, fetch: null };
+    if (memoryPlan) plan.memory = memoryPlan;
     const active = planIsActive(plan);
     if (type === 'anthropic') {
       if (active) await chatAnthropic(payload, write, controller.signal, plan);

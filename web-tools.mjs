@@ -13,6 +13,11 @@
  *             /v1/tools/fetch cloud APIs.
  */
 import crypto from 'node:crypto';
+import {
+  memoryRecallDefinition,
+  memoryUpdateDefinition,
+  isMemoryToolPlan,
+} from './memory-tools.mjs';
 
 export const SEARCH_TOOL_NAME = 'search_web';
 export const FETCH_TOOL_NAME = 'fetch_url';
@@ -249,7 +254,7 @@ export function planWebTools(provider, model, webTools) {
 export function isFunctionToolPlan(plan) {
   const fnSearch = !!plan.search && (plan.search.mode === 'local' || plan.search.backend === 'deepseek');
   const fnFetch = !!plan.fetch && (plan.fetch.mode === 'local' || plan.fetch.backend === 'deepseek');
-  return fnSearch || fnFetch;
+  return fnSearch || fnFetch || isMemoryToolPlan(plan);
 }
 
 export function needsSearchSystemPrompt(plan) {
@@ -274,6 +279,7 @@ export function openAiToolPlan(plan) {
     if (f.mode === 'local' || f.backend === 'deepseek') tools.push(fetchToolDefinition());
     else if (f.native === 'openrouter') tools.push({ type: 'openrouter:web_fetch' });
   }
+  if (isMemoryToolPlan(plan)) tools.push(memoryRecallDefinition(), memoryUpdateDefinition());
   return { tools, bodyExtra };
 }
 
@@ -301,6 +307,11 @@ export function anthropicToolPlan(plan) {
       });
     } else if (f.native === 'anthropic') {
       tools.push({ type: 'web_fetch_20250910', name: 'web_fetch', max_content_tokens: 30000 });
+    }
+  }
+  if (isMemoryToolPlan(plan)) {
+    for (const def of [memoryRecallDefinition(), memoryUpdateDefinition()]) {
+      tools.push({ name: def.function.name, description: def.function.description, input_schema: def.function.parameters });
     }
   }
   return { tools };
@@ -342,6 +353,11 @@ export function geminiToolPlan(plan) {
       });
     } else if (f.native === 'gemini') {
       tools.push({ url_context: {} });
+    }
+  }
+  if (isMemoryToolPlan(plan)) {
+    for (const def of [memoryRecallDefinition(), memoryUpdateDefinition()]) {
+      declarations.push({ name: def.function.name, description: def.function.description, parameters: def.function.parameters });
     }
   }
   if (declarations.length) tools.push({ function_declarations: declarations });

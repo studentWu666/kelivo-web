@@ -944,6 +944,7 @@
 
   let saveTimer = null;
   let saveRetries = 0;
+  let memorySaveEpoch = 0;
 
   function saveSoon(delay) {
     clearTimeout(saveTimer);
@@ -953,6 +954,9 @@
   }
 
   async function saveNow() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const epoch = memorySaveEpoch;
     try {
       const res = await fetch('/api/store', {
         method: 'PUT',
@@ -968,6 +972,10 @@
       });
       if (!res.ok) throw new Error('save failed (' + res.status + ')');
       saveRetries = 0;
+      // A model tool may have changed memory while this full-store save was in
+      // flight. Persist the merged client state again instead of letting the
+      // older snapshot overwrite the server-side tool result.
+      if (epoch !== memorySaveEpoch) await saveNow();
     } catch (err) {
       /* offline saves will be retried on the next change */
       if (state.cloud && saveRetries < 3) {
@@ -2087,12 +2095,16 @@
     if (!list.length) return '';
     const rows = list.map((t) => {
       const isFetch = t.name === 'fetch_url';
+      const isRecall = t.name === 'memory_recall';
+      const isMemoryUpdate = t.name === 'memory_update';
       const viaCloud = t.via === 'cloud';
-      const label = `${viaCloud ? '云端' : ''}${isFetch ? '网页抓取' : '网页搜索'}`;
-      const display = isFetch ? t.title || t.url || '' : t.query || '';
+      const label = isRecall ? '记忆检索' : isMemoryUpdate ? '记忆更新' : `${viaCloud ? '云端' : ''}${isFetch ? '网页抓取' : '网页搜索'}`;
+      const display = isRecall ? t.query || '最近记忆' : isMemoryUpdate ? ({ add: '新增', update: '更新', delete: '删除' }[t.action] || '更新') + (t.entry_id ? ` ${t.entry_id}` : '') : isFetch ? t.title || t.url || '' : t.query || '';
       let meta = '';
       if (t.status === 'running') meta = '进行中…';
       else if (t.status === 'error') meta = t.error || '失败';
+      else if (isRecall) meta = t.itemCount != null ? `${t.itemCount} 条记忆` : t.summary || '完成';
+      else if (isMemoryUpdate) meta = t.summary || '完成';
       else if (isFetch) meta = t.totalLength != null ? `${fmtInt(t.totalLength)} 字符` : t.summary || '完成';
       else meta = t.itemCount != null ? `${t.itemCount} 条结果` : t.summary || '完成';
       const stateIcon =
@@ -2103,7 +2115,7 @@
             : icon('check', 14);
       const chip =
         `<div class="mtool-head">` +
-        `<span class="mtool-ic">${icon(isFetch ? 'file-text' : 'search', 14)}</span>` +
+        `<span class="mtool-ic">${icon(isRecall || isMemoryUpdate ? 'brain' : isFetch ? 'file-text' : 'search', 14)}</span>` +
         `<span class="mtool-label">${esc(label)}</span>` +
         `<span class="mtool-title">${esc(display)}</span>` +
         `<span class="mtool-meta${t.status === 'error' ? ' err' : ''}">${esc(meta)}</span>` +
@@ -2116,7 +2128,7 @@
           : '';
         return `<div class="mtool done">${chip}${extra}</div>`;
       }
-      if (!isFetch && t.status === 'done' && Array.isArray(t.items) && t.items.length) {
+      if (!isFetch && !isRecall && !isMemoryUpdate && t.status === 'done' && Array.isArray(t.items) && t.items.length) {
         const links = t.items
           .map(
             (it) =>
@@ -2725,6 +2737,9 @@
     scrollToBottom();
 
     const asst = assistantOfConv(conv);
+    // Flush local edits before a tool-capable request so server-side memory
+    // mutations always start from the latest conversations/settings snapshot.
+    if (asst && asst.memoryEnabled) await saveNow();
     const builtOutgoing = buildOutgoingForConv(conv, asst, { excludeId: am.id });
     const outgoing = builtOutgoing.outgoing;
     const systemText = buildSystemForConv(conv, asst, { model, provider });
@@ -2762,6 +2777,7 @@
     };
     const wcfg = webSearchCfg();
     if (wcfg.search.enabled || wcfg.fetch.enabled) payload.webTools = buildWebToolsPayload(wcfg);
+    if (asst && asst.memoryEnabled) payload.memoryTools = { enabled: true, assistantId: asst.id };
     if (asst) {
       if (asst.topPEnabled) payload.topP = Math.min(1, Math.max(0, Number(asst.topP)));
       if (asst.maxTokensEnabled && Number(asst.maxTokens) > 0) payload.maxTokens = Math.floor(Number(asst.maxTokens));
@@ -2836,6 +2852,8 @@
               label: ev.label || '',
               query: ev.input && ev.input.query ? String(ev.input.query) : '',
               url: ev.input && ev.input.url ? String(ev.input.url) : '',
+              action: ev.input && ev.input.action ? String(ev.input.action) : '',
+              entry_id: ev.input && ev.input.entry_id ? String(ev.input.entry_id) : '',
               status: 'running',
               startedAt: Date.now(),
             });
@@ -2859,6 +2877,20 @@
             schedulePaint();
             lastStreamSave = 0;
             saveSoon(1200);
+          } else if (ev.type === 'memory_changed') {
+            memorySaveEpoch += 1;
+            if (ev.entry && ev.entry.id) {
+              const entry = normalizeMemoryEntry(ev.entry);
+              const idx = state.memoryEntries.findIndex((m) => String(m.id) === String(ev.entry.id));
+              if (entry) {
+                if (idx >= 0) state.memoryEntries[idx] = entry;
+                else state.memoryEntries.push(entry);
+              }
+            }
+            if (ev.deletedId) state.memoryEntries = state.memoryEntries.filter((m) => String(m.id) !== String(ev.deletedId));
+            saveSoon(0);
+            refreshMemoryUi();
+            schedulePaint();
           } else if (ev.type === 'usage') {
             const u = am.usage && typeof am.usage === 'object' ? am.usage : {};
             for (const k of ['prompt_tokens', 'completion_tokens', 'cached_tokens', 'cache_write_tokens', 'reasoning_tokens', 'total_tokens']) {
@@ -4385,7 +4417,8 @@
       `<section><h4>记忆类型</h4><p><b>身份</b>：关于用户是谁的稳定事实；<b>工作流</b>：用户习惯的做事方式；<b>语气</b>：偏好的交流风格；<b>指令</b>：希望助手长期遵守的要求。</p></section>` +
       `<section><h4>全局与助手范围</h4><p><b>全局</b>记忆对所有助手生效；<b>仅本助手</b>的记忆只在对应助手的话题里生效。</p></section>` +
       `<section><h4>记忆如何注入</h4><p>开启助手的长期记忆后，WebUI 会把用户画像与当前生效的记忆按类型整理成 &lt;user_profile&gt; / &lt;user_memory&gt; 区块附在系统提示词后面，并受「每类注入条数」限制。</p></section>` +
-      `<section><h4>后台整理</h4><p>原版 Kelivo 可以在对话后自动调用记忆模型判断、提取、去重并提炼画像；WebUI 目前不运行后台整理，只负责管理、导入导出与注入。</p></section>` +
+      `<section><h4>主动记忆工具</h4><p>开启长期记忆后，支持函数调用的模型还会获得 memory_recall 与 memory_update 工具：可检索注入范围之外的记忆，并在合适时新增、更新或删除长期记忆。新记忆默认仅属于当前助手，只有明确要求所有助手记住时才会保存为全局记忆。</p></section>` +
+      `<section><h4>后台整理</h4><p>原版 Kelivo 可以在对话后自动调用记忆模型判断、提取、去重并提炼画像；WebUI 不运行独立的后台整理任务，由当前对话模型通过记忆工具按需整理。</p></section>` +
       `<section><h4>常见问题</h4><p><b>为什么没记住？</b>请确认当前助手开启了「使用长期记忆」，并检查记忆范围是否属于该助手或全局。开启「使用旧版记忆」后改为只使用助手的旧版记忆列表。</p></section>` +
       `</div></div></div>`
     );
@@ -4919,10 +4952,10 @@
       )
       .join('');
     const count = (a.memories || []).length;
-    const sub = a.memoryEnabled ? (count ? `共 ${count} 条记忆，将随系统提示词一并发送` : '尚未整理') : '该助手未启用长期记忆';
+    const sub = a.memoryEnabled ? (count ? `共 ${count} 条记忆；自动注入，模型也可主动检索和更新` : '模型可通过记忆工具主动检索和更新') : '该助手未启用长期记忆';
     return (
       `<div class="asst-card">` +
-      `<div class="asst-row"><span class="asst-row-ic">${icon('brain', 20)}</span><span class="asst-row-main"><span class="asst-row-title">使用长期记忆</span><span class="asst-row-desc">允许助手记住重要信息，并在之后的对话中使用。</span></span><span class="asst-info-ic" title="开启后，下方记忆会加入系统提示词">${icon('info', 15)}</span>${sw(!!a.memoryEnabled, `data-action="asst-toggle" data-field="memoryEnabled" data-id="${a.id}"`)}</div>` +
+      `<div class="asst-row"><span class="asst-row-ic">${icon('brain', 20)}</span><span class="asst-row-main"><span class="asst-row-title">使用长期记忆</span><span class="asst-row-desc">自动注入已有记忆，并允许模型主动检索、新增或更新记忆。</span></span><span class="asst-info-ic" title="开启后，记忆会加入系统提示词，并注册 memory_recall / memory_update 工具">${icon('info', 15)}</span>${sw(!!a.memoryEnabled, `data-action="asst-toggle" data-field="memoryEnabled" data-id="${a.id}"`)}</div>` +
       `<div class="asst-row"><span class="asst-row-ic">${icon('clock', 20)}</span><span class="asst-row-main"><span class="asst-row-title">允许回忆过去对话</span><span class="asst-row-desc">允许助手按需搜索并引用以前的对话内容。</span></span><span class="asst-info-ic" title="WebUI 暂未实现自动回忆，仅保存开关">${icon('info', 15)}</span>${sw(!!a.memoryRecall, `data-action="asst-toggle" data-field="memoryRecall" data-id="${a.id}"`)}</div>` +
       `</div>` +
       `<button class="asst-card asst-link-card" type="button" data-action="asst-memory-settings">` +
