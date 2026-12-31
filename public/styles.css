@@ -4921,3 +4921,206 @@ html[data-theme="dark"] .ctx-pill.tone-warn .ctx-pill-pct {
   vertical-align: super; transform: translateY(-1px);
 }
 .cite-ref:hover { filter: brightness(0.95); text-decoration: none; }
+
+/* ==========================================================================
+   Image input: attach button, pending thumbnails, message gallery, lightbox
+   ========================================================================== */
+
+.attach-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  flex: none;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.attach-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.composer.drag-over {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 0 10px 0;
+}
+.composer-attachments[hidden] {
+  display: none;
+}
+.pimg {
+  position: relative;
+  width: 76px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pimg-thumb {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  display: grid;
+  place-items: center;
+}
+.pimg-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pimg.busy .pimg-thumb img {
+  opacity: 0.55;
+}
+.pimg-spin {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--primary) 30%, transparent);
+  border-top-color: var(--primary);
+  animation: mtool-spin 0.8s linear infinite;
+}
+.pimg-sub {
+  font-size: 10.5px;
+  color: var(--text-3);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+.pimg-x {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--text);
+  color: var(--surface);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  transition: transform 0.12s ease;
+}
+.pimg-x:hover {
+  transform: scale(1.06);
+}
+
+/* User message with images */
+.user-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.user-stack .bubble-user {
+  margin-left: 0;
+}
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  max-width: 78%;
+}
+.msg-img-btn {
+  display: block;
+  padding: 0;
+  background: none;
+  cursor: zoom-in;
+  border-radius: 14px;
+  overflow: hidden;
+  line-height: 0;
+  border: 1px solid var(--line);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+.msg-img-btn img {
+  width: 132px;
+  height: 132px;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.18s ease;
+}
+.msg-images.single .msg-img-btn img {
+  width: auto;
+  height: auto;
+  max-width: 280px;
+  max-height: 280px;
+  min-width: 96px;
+  min-height: 96px;
+}
+.msg-img-btn:hover img {
+  transform: scale(1.02);
+}
+
+/* Lightbox */
+.img-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.img-viewer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 10, 18, 0.78);
+  backdrop-filter: blur(2px);
+}
+.img-viewer img {
+  position: relative;
+  max-width: min(94vw, 1400px);
+  max-height: 88vh;
+  object-fit: contain;
+  border-radius: 14px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+  background: var(--surface);
+}
+.img-viewer-x {
+  position: absolute;
+  top: 18px;
+  right: 20px;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  transition: background 0.14s ease;
+}
+.img-viewer-x:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+@media (max-width: 720px) {
+  .msg-img-btn img {
+    width: 108px;
+    height: 108px;
+  }
+  .msg-images.single .msg-img-btn img {
+    max-width: 220px;
+    max-height: 220px;
+  }
+  .pimg,
+  .pimg-thumb {
+    width: 64px;
+  }
+  .pimg-thumb {
+    height: 64px;
+  }
+}

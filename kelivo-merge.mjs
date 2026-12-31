@@ -1138,6 +1138,9 @@ async function mergeFromSource(sourceBuf, store, dataDir) {
       const parts = [];
       if (isAsst && reasoning) parts.push({ kind: 'reasoning', payload: reasoning });
       if (content) parts.push({ kind: 'text', payload: content });
+      // WebUI-native image attachments are not exported into Kelivo's asset
+      // tables yet; give image-only turns a placeholder so the row keeps a part.
+      if (!isAsst && !content && Array.isArray(m.images) && m.images.length) parts.push({ kind: 'text', payload: '[图片]' });
       if (isAsst) parts.push({ kind: 'assistant_round_end', payload: 'null' });
       parts.forEach((p, i) => insPart.run(cid, String(m.id), i, p.kind, p.payload, ts, ts));
     }

@@ -12,6 +12,10 @@
   const elChatScroll = document.getElementById('chatScroll');
   const elChatInner = document.getElementById('chatInner');
   const elComposerInput = document.getElementById('composerInput');
+  const elComposer = document.getElementById('composer');
+  const elComposerAttachments = document.getElementById('composerAttachments');
+  const elAttachBtn = document.getElementById('attachBtn');
+  const elImageInput = document.getElementById('imageInput');
   const elModelBtn = document.getElementById('modelBtn');
   const elCtxBtn = document.getElementById('ctxBtn');
   const elSendBtn = document.getElementById('sendBtn');
@@ -194,6 +198,7 @@
     assistants: [],
     memoryEntries: [],
     profileFields: [],
+    pendingImages: [], // composer attachments: { key, name, status, previewUrl, id, mime, width, height, size }
     cloud: false, // true when served from a cloud adapter (Workers / EdgeOne): data lives in remote storage
     activeId: null,
     sendingConvId: null,
@@ -1182,15 +1187,33 @@
   }
 
   function userHtml(m) {
+    const imgs = Array.isArray(m.images) ? m.images.filter((im) => im && im.id) : [];
+    const gallery = imgs.length
+      ? `<div class="msg-images${imgs.length === 1 ? ' single' : ''}">` +
+        imgs
+          .map((im) => {
+            const src = `/api/uploads/${encodeURIComponent(im.id)}`;
+            return (
+              `<button class="msg-img-btn" type="button" data-action="view-image" data-src="${esc(src)}" data-name="${esc(im.name || '图片')}" title="${esc(im.name || '点击查看大图')}">` +
+              `<img src="${esc(src)}" alt="${esc(im.name || '图片')}" loading="lazy" />` +
+              `</button>`
+            );
+          })
+          .join('') +
+        `</div>`
+      : '';
+    const bubble = m.content ? `<div class="bubble-user">${esc(m.content)}</div>` : '';
     return (
       `<article class="msg msg-user" data-mid="${m.id}">` +
       `<div class="msg-head">` +
       `<div class="meta-text"><div class="meta-name">你</div><div class="meta-time">${fmtClock(m.createdAt)}</div></div>` +
       `<div class="avatar user">${icon('user', 15)}</div>` +
       `</div>` +
-      `<div class="bubble-user">${esc(m.content)}</div>` +
+      `<div class="user-stack">${gallery}${bubble}</div>` +
       `<div class="msg-actions">` +
-      `<button class="act-btn" type="button" data-action="copy-message" data-mid="${m.id}" title="复制">${icon('copy', 16)}</button>` +
+      (m.content
+        ? `<button class="act-btn" type="button" data-action="copy-message" data-mid="${m.id}" title="复制">${icon('copy', 16)}</button>`
+        : '') +
       `<button class="act-btn" type="button" data-action="edit-message" data-mid="${m.id}" title="编辑">${icon('pencil', 16)}</button>` +
       `<button class="act-btn" type="button" data-action="delete-message" data-mid="${m.id}" title="删除">${icon('trash', 16)}</button>` +
       `</div>` +
@@ -1209,6 +1232,17 @@
     const cjk = (s.match(/[\u3000-\u9fff\uf900-\ufaff]/g) || []).length;
     const rest = s.length - cjk;
     return Math.max(1, Math.round(cjk / 1.6 + rest / 4));
+  }
+
+  // Rough per-image token estimate: area / 750 (Claude-style), clamped.
+  function estimateImageTokens(images) {
+    let sum = 0;
+    for (const im of images || []) {
+      const w = Number(im && im.width) || 0;
+      const h = Number(im && im.height) || 0;
+      sum += w > 0 && h > 0 ? Math.min(1600, Math.max(120, Math.round((w * h) / 750))) : 1000;
+    }
+    return sum;
   }
 
   function fmtTok(n) {
@@ -1288,7 +1322,7 @@
       if (options.excludeId && m.id === options.excludeId) continue;
       if (options.skipStreaming && m.id === state.activeAssistantId) continue;
       if (m.error) continue;
-      if ((m.role === 'user' || m.role === 'assistant') && m.content) raw.push(m);
+      if ((m.role === 'user' || m.role === 'assistant') && (m.content || (m.role === 'user' && Array.isArray(m.images) && m.images.length))) raw.push(m);
     }
     const total = raw.length;
     let history = raw;
@@ -1320,8 +1354,13 @@
           content += `\n\n[当前时间：${asst.promptIsoTime ? p.iso : p.datetime}]`;
         }
       }
-      outgoing.push({ role: m.role, content });
-      const t = estimateTokens(content);
+      const outMsg = { role: m.role, content };
+      if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
+        const refs = m.images.filter((im) => im && im.id).map((im) => ({ id: im.id, mime: im.mime || '' }));
+        if (refs.length) outMsg.images = refs;
+      }
+      outgoing.push(outMsg);
+      const t = estimateTokens(content) + (outMsg.images ? estimateImageTokens(m.images) : 0);
       if (m.role === 'user') {
         userTokens += t;
         userCount++;
@@ -1393,7 +1432,7 @@
       if (options.excludeId && m.id === options.excludeId) continue;
       if (options.skipStreaming && m.id === state.activeAssistantId) continue;
       if (m.error) continue;
-      if ((m.role === 'user' || m.role === 'assistant') && m.content) raw.push(m);
+      if ((m.role === 'user' || m.role === 'assistant') && (m.content || (m.role === 'user' && Array.isArray(m.images) && m.images.length))) raw.push(m);
     }
     const limit = asst && asst.contextCountEnabled ? Math.floor(Number(asst.contextCount) || 0) : 0;
     if (limit > 0 && raw.length > limit) raw = raw.slice(-Math.max(1, limit));
@@ -1403,7 +1442,10 @@
         if (p && p.content) list.push({ role: p.role === 'assistant' ? 'assistant' : 'user', content: String(p.content) });
       }
     }
-    for (const m of raw) list.push({ role: m.role, content: String(m.content) });
+    for (const m of raw) {
+      const imgKey = m.role === 'user' && Array.isArray(m.images) ? m.images.map((im) => (im && im.id) || '').join(',') : '';
+      list.push({ role: m.role, content: String(m.content || '') + (imgKey ? `\u0002img:${imgKey}` : '') });
+    }
     return list;
   }
 
@@ -2236,6 +2278,10 @@
       icon('chevron-down', 15);
 
     const hasText = elComposerInput.value.trim().length > 0;
+    const pending = state.pendingImages || [];
+    const readyImages = pending.filter((p) => p.status === 'ready');
+    const uploadingImages = pending.some((p) => p.status === 'uploading');
+    const hasContent = hasText || readyImages.length > 0;
     const sendingHere = !!conv && state.sendingConvId === conv.id;
     const busyElsewhere = !!state.sendingConvId && !sendingHere;
 
@@ -2253,9 +2299,9 @@
       elSendBtn.setAttribute('aria-label', '发送');
     } else {
       elSendBtn.innerHTML = icon('arrow-up', 19);
-      elSendBtn.className = `send-btn${hasText ? ' ready' : ''}`;
-      elSendBtn.disabled = !hasText;
-      elSendBtn.title = '发送';
+      elSendBtn.className = `send-btn${hasContent && !uploadingImages ? ' ready' : ''}`;
+      elSendBtn.disabled = !hasContent || uploadingImages;
+      elSendBtn.title = uploadingImages ? '图片处理中…' : '发送';
       elSendBtn.setAttribute('aria-label', '发送');
     }
     updateContextPill();
@@ -2395,14 +2441,203 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Composer image attachments (vision input)
+  // -------------------------------------------------------------------------
+
+  const MAX_PENDING_IMAGES = 8;
+  const IMAGE_MAX_DIM = 2048;
+  const IMAGE_MAX_UPLOAD_BYTES = 2.5 * 1024 * 1024;
+  const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+  function imageReadDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = () => reject(new Error('读取图片失败'));
+      fr.readAsDataURL(file);
+    });
+  }
+
+  function imageLoadElement(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('无法解码图片'));
+      img.src = src;
+    });
+  }
+
+  // Re-encodes large images as JPEG (max 2048px on the long side, ≤2.5 MB) so
+  // uploads stay well under cloud functions' 6 MB request-body limit while
+  // small images (and GIFs) are sent untouched.
+  async function prepareImageFile(file) {
+    if (!IMAGE_TYPES.includes(file.type)) throw new Error('仅支持 PNG / JPEG / WebP / GIF 图片');
+    if (file.size > 25 * 1024 * 1024) throw new Error('图片过大（上限 25 MB）');
+    const name = String(file.name || '图片').slice(0, 120);
+    const rawUrl = await imageReadDataUrl(file);
+    const img = await imageLoadElement(rawUrl);
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (!w || !h) throw new Error('无法读取图片尺寸');
+    if (file.type === 'image/gif' && file.size <= IMAGE_MAX_UPLOAD_BYTES) {
+      return { dataUrl: rawUrl, mime: 'image/gif', width: w, height: h, name };
+    }
+    if (Math.max(w, h) <= IMAGE_MAX_DIM && file.size <= IMAGE_MAX_UPLOAD_BYTES) {
+      return { dataUrl: rawUrl, mime: file.type, width: w, height: h, name };
+    }
+    let scale = Math.min(1, IMAGE_MAX_DIM / Math.max(w, h));
+    let quality = 0.88;
+    let cw = w;
+    let ch = h;
+    let out = '';
+    for (let attempt = 0; attempt < 7; attempt++) {
+      cw = Math.max(1, Math.round(w * scale));
+      ch = Math.max(1, Math.round(h * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(img, 0, 0, cw, ch);
+      out = canvas.toDataURL('image/jpeg', quality);
+      const b64len = out.length - out.indexOf(',') - 1;
+      const bytes = Math.floor((b64len * 3) / 4);
+      if (bytes <= IMAGE_MAX_UPLOAD_BYTES) {
+        return { dataUrl: out, mime: 'image/jpeg', width: cw, height: ch, name };
+      }
+      if (quality > 0.62) quality = Math.max(0.6, quality - 0.1);
+      else scale *= 0.72;
+    }
+    throw new Error('图片压缩后仍超过 2.5 MB，请换一张更小的图片');
+  }
+
+  function renderPendingImages() {
+    const list = state.pendingImages || [];
+    if (!list.length) {
+      elComposerAttachments.hidden = true;
+      elComposerAttachments.innerHTML = '';
+      return;
+    }
+    elComposerAttachments.hidden = false;
+    elComposerAttachments.innerHTML = list
+      .map((it) => {
+        const busy = it.status === 'uploading';
+        const thumb = it.previewUrl ? `<img src="${esc(it.previewUrl)}" alt="${esc(it.name || '')}" />` : '';
+        const dims = it.width && it.height ? `${it.width}×${it.height}` : '';
+        const sub = busy ? '处理中…' : [dims, it.size ? fmtBytes(it.size) : ''].filter(Boolean).join(' · ');
+        return (
+          `<div class="pimg${busy ? ' busy' : ''}" data-key="${esc(it.key)}" title="${esc(it.name || '')}">` +
+          `<div class="pimg-thumb">${thumb}${busy ? '<span class="pimg-spin"></span>' : ''}</div>` +
+          (sub ? `<span class="pimg-sub">${esc(sub)}</span>` : '') +
+          `<button class="pimg-x" type="button" data-action="remove-pending-image" data-key="${esc(it.key)}" aria-label="移除图片" title="移除">${icon('x', 13)}</button>` +
+          `</div>`
+        );
+      })
+      .join('');
+  }
+
+  function removePendingImage(key) {
+    const i = (state.pendingImages || []).findIndex((p) => p.key === key);
+    if (i >= 0) state.pendingImages.splice(i, 1);
+    renderPendingImages();
+    updateComposer();
+  }
+
+  async function uploadPendingImage(file, item) {
+    try {
+      const prep = await prepareImageFile(file);
+      if (state.pendingImages.indexOf(item) < 0) return;
+      item.previewUrl = prep.dataUrl;
+      item.width = prep.width;
+      item.height = prep.height;
+      item.mime = prep.mime;
+      item.name = prep.name || item.name;
+      renderPendingImages();
+      const res = await fetch('/api/uploads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataUrl: prep.dataUrl, name: item.name, width: prep.width, height: prep.height }),
+      });
+      let j = null;
+      try {
+        j = await res.json();
+      } catch (err) {
+        j = null;
+      }
+      if (!res.ok || !j || !j.ok || !j.image) throw new Error((j && j.error) || `图片上传失败（${res.status}）`);
+      const im = j.image;
+      if (state.pendingImages.indexOf(item) < 0) return;
+      Object.assign(item, {
+        id: im.id,
+        mime: im.mime || item.mime,
+        width: im.width || item.width,
+        height: im.height || item.height,
+        size: im.size || 0,
+        name: im.name || item.name,
+        status: 'ready',
+        previewUrl: `/api/uploads/${encodeURIComponent(im.id)}`,
+      });
+      renderPendingImages();
+      updateComposer();
+    } catch (err) {
+      const idx = state.pendingImages.indexOf(item);
+      if (idx >= 0) state.pendingImages.splice(idx, 1);
+      renderPendingImages();
+      updateComposer();
+      toast(String((err && err.message) || err || '图片处理失败'));
+    }
+  }
+
+  function addImageFiles(fileList) {
+    const files = Array.from(fileList || []);
+    for (const file of files) {
+      if (!file || !IMAGE_TYPES.includes(file.type)) {
+        toast(`不支持的图片格式：${(file && file.name) || '未知文件'}（支持 PNG / JPEG / WebP / GIF）`);
+        continue;
+      }
+      if ((state.pendingImages || []).length >= MAX_PENDING_IMAGES) {
+        toast(`一条消息最多发送 ${MAX_PENDING_IMAGES} 张图片`);
+        break;
+      }
+      const item = { key: uid('pimg'), name: file.name || '图片', status: 'uploading', previewUrl: '' };
+      state.pendingImages.push(item);
+      renderPendingImages();
+      updateComposer();
+      uploadPendingImage(file, item);
+    }
+  }
+
+  function closeImageViewer() {
+    $$('.img-viewer').forEach((n) => n.remove());
+  }
+
+  function openImageViewer(src, name) {
+    closeImageViewer();
+    const d = document.createElement('div');
+    d.className = 'img-viewer';
+    d.innerHTML =
+      `<div class="img-viewer-backdrop" data-action="close-image-viewer"></div>` +
+      `<img src="${esc(src)}" alt="${esc(name || '图片')}" />` +
+      `<button class="img-viewer-x" type="button" data-action="close-image-viewer" aria-label="关闭">${icon('x', 20)}</button>`;
+    document.body.appendChild(d);
+  }
+
   async function doSend() {
     if (state.sendingConvId) {
       const current = activeConv();
       if (current && state.sendingConvId === current.id) stopGenerating();
       return;
     }
+    const pending = state.pendingImages || [];
+    if (pending.some((p) => p.status === 'uploading')) {
+      toast('图片还在处理中，请稍候');
+      return;
+    }
+    const readyImages = pending.filter((p) => p.status === 'ready' && p.id);
     const text = elComposerInput.value.trim();
-    if (!text) return;
+    if (!text && !readyImages.length) return;
 
     let conv = activeConv();
     const info = scopeModelInfo(conv);
@@ -2424,11 +2659,24 @@
     }
 
     const now = Date.now();
-    conv.messages.push({ id: uid('m'), role: 'user', content: text, createdAt: now });
-    if (isDefaultTitle(conv.title)) conv.title = deriveTitle(text);
+    const userMsg = { id: uid('m'), role: 'user', content: text, createdAt: now };
+    if (readyImages.length) {
+      userMsg.images = readyImages.map((p) => ({
+        id: p.id,
+        mime: p.mime || '',
+        name: p.name || '',
+        width: p.width || 0,
+        height: p.height || 0,
+        size: p.size || 0,
+      }));
+    }
+    conv.messages.push(userMsg);
+    if (isDefaultTitle(conv.title)) conv.title = deriveTitle(text || `图片 · ${(readyImages[0] && readyImages[0].name) || '已发送'}`);
     conv.updatedAt = now;
 
     elComposerInput.value = '';
+    state.pendingImages = [];
+    renderPendingImages();
     autoGrow();
     updateComposer();
     state.ui.stickBottom = true;
@@ -2703,14 +2951,15 @@
       confirmText: '保存并发送',
       onConfirm: (v) => {
         const text = v.trim();
-        if (!text) return;
+        const hasImages = Array.isArray(m.images) && m.images.length > 0;
+        if (!text && !hasImages) return;
         const idx = conv.messages.indexOf(m);
         if (idx < 0) return;
         m.content = text;
         m.createdAt = Date.now();
         conv.messages.splice(idx + 1);
         conv.updatedAt = Date.now();
-        if (isDefaultTitle(conv.title)) conv.title = deriveTitle(text);
+        if (isDefaultTitle(conv.title)) conv.title = deriveTitle(text || '图片');
         state.ui.stickBottom = true;
         renderChat();
         renderSidebar();
@@ -5752,6 +6001,18 @@
       case 'ws-test':
         runWsTest();
         break;
+      case 'pick-image':
+        if (elImageInput) elImageInput.click();
+        break;
+      case 'remove-pending-image':
+        removePendingImage(t.dataset.key);
+        break;
+      case 'view-image':
+        openImageViewer(t.dataset.src, t.dataset.name);
+        break;
+      case 'close-image-viewer':
+        closeImageViewer();
+        break;
       case 'send':
         if (state.sendingConvId && state.sendingConvId === state.activeId) stopGenerating();
         else doSend();
@@ -6535,6 +6796,10 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if ($('.img-viewer')) {
+        closeImageViewer();
+        return;
+      }
       if ($$('.popover').length) {
         closePopovers();
         return;
@@ -6587,6 +6852,64 @@
       if (a) a.click();
     }
   });
+
+  // ---- composer image attachments (picker / paste / drag-drop) -------------
+  if (elAttachBtn) elAttachBtn.innerHTML = icon('image', 18);
+  if (elImageInput) {
+    elImageInput.addEventListener('change', () => {
+      const files = Array.from(elImageInput.files || []);
+      elImageInput.value = '';
+      if (files.length) addImageFiles(files);
+    });
+  }
+  if (elComposerInput) {
+    elComposerInput.addEventListener('paste', (e) => {
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const files = [];
+      for (const it of dt.items || []) {
+        if (it && it.kind === 'file' && /^image\//.test(it.type || '')) {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (!files.length && dt.files) {
+        for (const f of dt.files) if (f && /^image\//.test(f.type || '')) files.push(f);
+      }
+      if (files.length) {
+        e.preventDefault();
+        addImageFiles(files);
+      }
+    });
+  }
+  if (elComposer) {
+    let dragDepth = 0;
+    const dragHasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+    elComposer.addEventListener('dragenter', (e) => {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      elComposer.classList.add('drag-over');
+    });
+    elComposer.addEventListener('dragover', (e) => {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    elComposer.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) elComposer.classList.remove('drag-over');
+    });
+    elComposer.addEventListener('drop', (e) => {
+      if (!dragHasFiles(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      elComposer.classList.remove('drag-over');
+      const files = Array.from(e.dataTransfer.files || []).filter((f) => f && IMAGE_TYPES.includes(f.type));
+      if (files.length) addImageFiles(files);
+      else toast('只能拖入图片文件（PNG / JPEG / WebP / GIF）');
+    });
+  }
 
   elChatScroll.addEventListener(
     'scroll',

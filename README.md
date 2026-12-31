@@ -13,10 +13,10 @@
 
 | 平台 | 部署方式 | 数据存哪里 | 配置文件 |
 | --- | --- | --- | --- |
-| **Cloudflare Workers** | 点「Deploy to Cloudflare Workers」→ 授权 GitHub → 自动创建 Worker、静态资源与 KV | Workers KV（绑定 `KELIVO_KV`，键 `store`） | `wrangler.jsonc`、`cloud/cloudflare.mjs` |
-| **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间，键 `store.json`） | `edgeone.json`、`cloud-functions/api/*.js` |
+| **Cloudflare Workers** | 点「Deploy to Cloudflare Workers」→ 授权 GitHub → 自动创建 Worker、静态资源与 KV | Workers KV（绑定 `KELIVO_KV`：键 `store` 存数据，`img:<id>` 存聊天图片） | `wrangler.jsonc`、`cloud/cloudflare.mjs` |
+| **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间：`store.json` 存数据，`img/<id>` 存聊天图片） | `edgeone.json`、`cloud-functions/api/*.js` |
 
-- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store` 与本地版行为一致（包括三种协议的流式聊天与 Web Search / Web Fetch 工具循环）
+- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store`、`/api/uploads` 与本地版行为一致（包括三种协议的流式聊天、Web Search / Web Fetch 工具循环与图片发送）
 - 云端版把数据存在平台存储里，换设备打开同一个地址即可继续使用；**设置页的「数据备份」会改为云端说明**——原版 Kelivo ZIP 备份的导入 / 导出与 WebDAV 备份依赖本机文件系统与 SQLite，只在本地 `node server.mjs` 运行时可用
 - Cloudflare KV 在 `wrangler.jsonc` 里只写了绑定名，首次部署时 Wrangler 会自动创建命名空间（Beta 自动预置）；也可以自己在控制台创建后把 `id` 填进去
 - **EdgeOne Makers 的函数超时（SSE 长连接）**：Cloud Functions 默认单次请求最长只能跑 **30 秒**，超时会被平台直接掐断 SSE 连接（表现为回复到一半停住或空回复）。`edgeone.json` 里已设置 `cloudFunctions.nodejs.maxDuration: 120`（免费版上限 120 秒，专业版可到 900 秒），单次回复 / 多轮工具循环最长约 2 分钟；超过仍会被平台中断，此时前端会提示「连接提前中断」而不再静默空白。需要更长回复时请用本地版、Cloudflare，或升级后调高 `maxDuration`
@@ -119,6 +119,15 @@ server {
 - 回复中会显示工具活动卡片（「网页搜索 · 关键词 · N 条结果」「网页抓取 · 标题 · 字符数」，可展开查看来源列表、抓取卡片带原文链接），`[cite:id]` 会渲染为可点击的编号来源角标；工具记录随消息保存在本地，刷新后仍可查看；多轮请求的 Token 用量会累计汇总
 - 修改设置后立即作用于下一次回复；本地 / 云端模式会体现在上下文的「工具」分项估算中
 
+**图片输入（视觉模型）**
+- 输入框新增图片按钮（也可以直接粘贴剪贴板里的图片，或把图片拖进输入框区域），一次最多 8 张 PNG / JPEG / WebP / GIF
+- 大于 2048px 或超过 2.5 MB 的图片会自动用 Canvas 压缩为 JPEG（最长边 2048、逐级降低画质），保证单张上传不触碰云端 6 MB 请求体上限；小图与 GIF 原样发送
+- 图片上传后保存在本地 `data/uploads/`（云端版存到平台存储：Cloudflare KV 的 `img:<id>` / EdgeOne Blob 的 `img/<id>`），消息里只记录 `{ id, mime, name, width, height, size }` 元数据；后续轮次由服务端按 id 重新读取并内联为 base64，前端无需重复上传
+- 按协议转换为各自的多模态格式：OpenAI 兼容 `content: [{type:'text'}, {type:'image_url', image_url:{url:'data:...'}}]`；Anthropic `{type:'image', source:{type:'base64', media_type, data}}` + 文本块；Gemini `inlineData: { mimeType, data }` + 文本 part；纯文字消息保持原来的字符串格式不变
+- 聊天里显示图片缩略图（点击查看大图，Esc 关闭），刷新后仍可查看；纯图片消息可不带文字发送；上下文用量估算会计入图片的粗略 token（面积 / 750，单张 120–1600）
+- 仅对支持视觉（多模态）的模型有效：DeepSeek 对话 / 推理等纯文本模型发送图片会由上游返回报错提示；Web Search / Web Fetch 的工具循环同样会携带历史图片
+- 图片只保存在 WebUI 自己的数据里，不包含在导出的 Kelivo ZIP 备份中（纯图片消息导出时写入占位文本 `[图片]`）
+
 **外观与设置**
 - 浅色 / 深色 / 跟随系统，配色取自 Kelivo 默认的 Material 3 主题
 - 桌面布局：64px 导航栏 + 300px 侧边栏 + 聊天区（侧边栏可收起）
@@ -190,7 +199,7 @@ kelivo-web/
 ├─ cloud/cloudflare.mjs    # Cloudflare Workers 入口（KV 绑定 + Static Assets）
 ├─ cloud/edgeone.mjs       # EdgeOne 云函数共用封装（路由 handler + Blob 存储）
 ├─ cloud/edgeone-fetch.mjs # EdgeOne Node 运行时的 fetch 兼容层（基于 node:https，绕开平台出网代理占位符问题）
-├─ cloud-functions/        # EdgeOne Makers 云函数目录（每个接口一个文件：api/chat.js、api/store.js、api/models.js…，使用 Blob 存储）
+├─ cloud-functions/        # EdgeOne Makers 云函数目录（每个接口一个文件：api/chat.js、api/store.js、api/models.js、api/uploads.js、api/uploads/[id].js…，使用 Blob 存储）
 ├─ wrangler.jsonc          # Cloudflare Workers 配置（静态资源 public/、nodejs_compat、KELIVO_KV 自动预置）
 ├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数、maxDuration 120 秒）
 ├─ kelivo-merge.mjs        # 以 data/kelivo-source.zip 为底的差异合并导出（保留附件与原版专属数据）
@@ -216,6 +225,8 @@ kelivo-web/
 | `/api/store` | GET / PUT | 读取 / 保存本地数据（设置、提供商、助手、话题、记忆、用户画像） |
 | `/api/models` | POST | 按提供商配置拉取模型列表 |
 | `/api/websearch/test` | POST | 用当前本地搜索配置（Brave / DeepSeek）执行一次测试搜索 |
+| `/api/uploads` | POST | 上传聊天图片（PNG / JPEG / WebP / GIF，单张 ≤ 5 MB），返回 `{ ok, image: { id, mime, name, width, height, size } }` |
+| `/api/uploads/:id` | GET | 读取已上传的聊天图片（`message.images[].id` 引用；本地读 `data/uploads/`，云端读 KV / Blob） |
 | `/api/chat` | POST | 流式聊天补全（统一 SSE：`delta`、`reasoning`、`usage`、`tool_start`、`tool_end`、`error`、`done`）；启用 Web Search / Web Fetch 时自动处理 function calling 工具循环 |
 | `/api/backup/export-kelivo` | POST | 按原版 Kelivo 备份格式（ZIP，含 `database/kelivo.db`）导出当前数据 |
 | `/api/backup/import-kelivo` | POST | 上传原版 Kelivo ZIP 备份并转换为本地数据（含记忆与用户画像），同时保留原始 ZIP 供合并导出 |
@@ -228,7 +239,7 @@ kelivo-web/
 
 ## 已知限制
 
-- 只支持纯文本对话——没有图片/PDF 附件、MCP、工作区/终端（数学公式由 KaTeX 渲染，但 Mermaid 图表仍按代码块显示）；工具调用仅实现 Web Search / Web Fetch（本地搜索 / 云端处理），多轮工具调用的中间结果不写回话题历史（只保留最终回复与工具卡片）
+- 已支持给模型发图片（多模态视觉输入，见上面「图片输入」）；没有 PDF / 其它文件附件、MCP、工作区/终端（数学公式由 KaTeX 渲染，但 Mermaid 图表仍按代码块显示）；工具调用仅实现 Web Search / Web Fetch（本地搜索 / 云端处理），多轮工具调用的中间结果不写回话题历史（只保留最终回复与工具卡片）
 - 助手的「本地工具」里只有「时间信息」实际生效；其余开关、`允许回忆过去对话`、`独立对话指令注入` 等会被保存但暂未实现对应能力
 - 记忆：WebUI 不运行原版的后台自动整理流程（Gatekeeper / Extract / Smart Add / Profile Distiller 只是可编辑的提示词模板，不会自动调用模型生成记忆），也不支持流程追踪记录；新建、编辑、导入导出、用户画像与记忆注入均已实现
 - 设置中的 MCP、工作区、技能、快捷短语（全局）、指令注入、世界书、语音服务、网络代理为占位页；助手的技能 / MCP / 委派分页同样暂未接入

@@ -67,6 +67,12 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const IMAGE_MIME_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+const IMAGE_EXT_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+const IMAGE_ID_RE = /^img_[a-f0-9]{8,32}\.(png|jpg|webp|gif)$/;
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -104,6 +110,79 @@ function readJsonBody(req, limit = 32 * 1024 * 1024) {
     });
     req.on('error', reject);
   });
+}
+
+export function imageMimeFromId(id) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(id || ''));
+  return m ? IMAGE_EXT_MIME[m[1].toLowerCase()] || '' : '';
+}
+
+function randomHexId(nBytes) {
+  const a = new Uint8Array(nBytes);
+  globalThis.crypto.getRandomValues(a);
+  let out = '';
+  for (const b of a) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+// Decodes a validated image data URL (PNG / JPEG / WebP / GIF) into bytes + metadata.
+export function decodeImageUpload(body) {
+  const dataUrl = body && typeof body.dataUrl === 'string' ? body.dataUrl : '';
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\r\n]+)$/.exec(dataUrl);
+  if (!m) throw new Error('仅支持 PNG / JPEG / WebP / GIF 图片');
+  const mime = m[1];
+  const bytes = Buffer.from(m[2], 'base64');
+  if (!bytes.length) throw new Error('图片数据为空');
+  if (bytes.length > MAX_IMAGE_BYTES) {
+    throw new Error(`图片过大（${(bytes.length / 1048576).toFixed(1)} MB），单张上限 ${Math.round(MAX_IMAGE_BYTES / 1048576)} MB`);
+  }
+  const id = `img_${randomHexId(8)}.${IMAGE_MIME_EXT[mime]}`;
+  const width = Math.max(0, Math.round(Number(body.width) || 0));
+  const height = Math.max(0, Math.round(Number(body.height) || 0));
+  const name = String(body.name || '').trim().slice(0, 120) || id;
+  return { id, mime, bytes, name, width, height, size: bytes.length };
+}
+
+export function isValidImageId(id) {
+  return IMAGE_ID_RE.test(String(id || ''));
+}
+
+export function imageMetaFromUpload(up) {
+  return { id: up.id, mime: up.mime, name: up.name, width: up.width, height: up.height, size: up.size };
+}
+
+// Resolves message.images references into inline base64 before talking upstream.
+// loader(id) → Promise<{ mime, base64 } | null>
+export async function hydrateChatImages(payload, loader) {
+  if (!payload || !Array.isArray(payload.messages)) return;
+  for (const m of payload.messages) {
+    if (!m || typeof m !== 'object' || !Array.isArray(m.images) || !m.images.length) continue;
+    const loaded = [];
+    for (const img of m.images) {
+      if (!img || typeof img !== 'object') continue;
+      const id = String(img.id || '');
+      if (!IMAGE_ID_RE.test(id)) continue;
+      try {
+        const r = await loader(id);
+        if (r && typeof r.base64 === 'string' && r.base64) {
+          loaded.push({ mime: r.mime || String(img.mime || '') || imageMimeFromId(id), data: r.base64 });
+        }
+      } catch {
+        /* unreadable image: skip it rather than failing the whole request */
+      }
+    }
+    m._images = loaded;
+  }
+}
+
+async function readUploadImage(id) {
+  if (!IMAGE_ID_RE.test(String(id || ''))) return null;
+  try {
+    const buf = await fsp.readFile(path.join(UPLOAD_DIR, id));
+    return { mime: imageMimeFromId(id), base64: buf.toString('base64') };
+  } catch {
+    return null;
+  }
 }
 
 function trimBase(base) {
@@ -296,10 +375,50 @@ function normalizeMessages(messages) {
   const out = [];
   for (const m of messages || []) {
     if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
-    if (typeof m.content !== 'string' || !m.content) continue;
-    out.push({ role: m.role, content: m.content });
+    const content = typeof m.content === 'string' ? m.content : '';
+    const images =
+      m.role === 'user' && Array.isArray(m._images)
+        ? m._images.filter((i) => i && typeof i.data === 'string' && i.data && /^image\//.test(String(i.mime || '')))
+        : [];
+    if (!content && !images.length) continue;
+    out.push({ role: m.role, content, images });
   }
   return out;
+}
+
+// ---- multimodal message builders (per protocol) ----------------------------
+
+function toOpenAiMessage(m) {
+  if (!m.images || !m.images.length) return { role: m.role, content: m.content };
+  const parts = [];
+  if (m.content) parts.push({ type: 'text', text: m.content });
+  for (const img of m.images) {
+    parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.data}` } });
+  }
+  return { role: m.role, content: parts };
+}
+
+function toAnthropicMessage(m) {
+  if (!m.images || !m.images.length) return { role: m.role, content: m.content };
+  const blocks = [];
+  for (const img of m.images) {
+    blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mime, data: img.data } });
+  }
+  if (m.content) blocks.push({ type: 'text', text: m.content });
+  return { role: m.role, content: blocks };
+}
+
+function toGeminiParts(m) {
+  const parts = [];
+  for (const img of m.images || []) {
+    parts.push({ inlineData: { mimeType: img.mime, data: img.data } });
+  }
+  if (m.content) parts.push({ text: m.content });
+  return parts;
+}
+
+function toGeminiContents(msgs) {
+  return msgs.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: toGeminiParts(m) }));
 }
 
 // ---- usage normalisation (all providers → one shape) -----------------------
@@ -399,7 +518,7 @@ export async function streamOpenAI(payload, write, signal) {
 
   const msgs = [];
   if (system) msgs.push({ role: 'system', content: String(system) });
-  msgs.push(...normalizeMessages(messages));
+  msgs.push(...normalizeMessages(messages).map(toOpenAiMessage));
 
   const baseBody = { model, messages: msgs, stream: true };
   if (typeof temperature === 'number' && Number.isFinite(temperature)) baseBody.temperature = temperature;
@@ -461,7 +580,7 @@ export async function streamOpenAI(payload, write, signal) {
 export async function streamAnthropic(payload, write, signal) {
   const { provider, model, messages, system, temperature, maxTokens, topP } = payload;
   const base = anthropicBase(provider);
-  const msgs = normalizeMessages(messages);
+  const msgs = normalizeMessages(messages).map(toAnthropicMessage);
   if (!msgs.length) throw new Error('没有可发送的消息');
 
   const body = {
@@ -548,10 +667,7 @@ export async function streamGemini(payload, write, signal) {
   const msgs = normalizeMessages(messages);
   if (!msgs.length) throw new Error('没有可发送的消息');
 
-  const contents = msgs.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+  const contents = toGeminiContents(msgs);
   const generationConfig = {};
   if (typeof temperature === 'number' && Number.isFinite(temperature)) generationConfig.temperature = temperature;
   if (typeof topP === 'number' && Number.isFinite(topP)) generationConfig.topP = topP;
@@ -686,7 +802,7 @@ export async function chatOpenAI(payload, write, signal, plan) {
   const sysText = withCitationsPrompt(payload.system, plan);
   const msgs = [];
   if (sysText) msgs.push({ role: 'system', content: sysText });
-  msgs.push(...normalizeMessages(payload.messages));
+  msgs.push(...normalizeMessages(payload.messages).map(toOpenAiMessage));
 
   const base = { model };
   if (typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)) base.temperature = payload.temperature;
@@ -798,7 +914,7 @@ export async function chatOpenAI(payload, write, signal, plan) {
 export async function chatAnthropic(payload, write, signal, plan) {
   const { provider, model } = payload;
   const base = anthropicBase(provider);
-  const msgs = normalizeMessages(payload.messages).map((m) => ({ role: m.role, content: m.content }));
+  const msgs = normalizeMessages(payload.messages).map(toAnthropicMessage);
   if (!msgs.length) throw new Error('没有可发送的消息');
   const toolPlan = anthropicToolPlan(plan);
   const sysText = withCitationsPrompt(payload.system, plan);
@@ -928,10 +1044,7 @@ export async function chatGemini(payload, write, signal, plan) {
   const base = geminiBase(provider);
   const msgs = normalizeMessages(payload.messages);
   if (!msgs.length) throw new Error('没有可发送的消息');
-  const contents = msgs.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
+  const contents = toGeminiContents(msgs);
   const toolPlan = geminiToolPlan(plan);
   const sysText = withCitationsPrompt(payload.system, plan);
   const generationConfig = {};
@@ -1020,6 +1133,8 @@ async function handleChat(req, res) {
   if (!model) return sendJson(res, 400, { error: '缺少模型名称' });
   if (!Array.isArray(messages) || !messages.length) return sendJson(res, 400, { error: '没有可发送的消息' });
 
+  await hydrateChatImages(payload, readUploadImage);
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -1087,6 +1202,47 @@ async function handleWebSearchTest(req, res) {
     sendJson(res, 200, { ok: true, ...out });
   } catch (err) {
     sendJson(res, 200, { ok: false, error: String((err && err.message) || err) });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Image uploads / serving (user-sent images, referenced by message.images[].id)
+// ---------------------------------------------------------------------------
+
+async function handleImageUpload(req, res) {
+  try {
+    const body = await readJsonBody(req, 10 * 1024 * 1024);
+    const up = decodeImageUpload(body);
+    await fsp.mkdir(UPLOAD_DIR, { recursive: true });
+    await fsp.writeFile(path.join(UPLOAD_DIR, up.id), up.bytes, { flag: 'wx' });
+    return sendJson(res, 200, { ok: true, image: imageMetaFromUpload(up) });
+  } catch (err) {
+    return sendJson(res, 200, { ok: false, error: String((err && err.message) || err) });
+  }
+}
+
+async function serveUpload(pathname, req, res) {
+  let id = '';
+  try {
+    id = decodeURIComponent(pathname.slice('/api/uploads/'.length));
+  } catch {
+    id = '';
+  }
+  if (!IMAGE_ID_RE.test(id)) return sendJson(res, 404, { error: 'Not found' });
+  try {
+    const filePath = path.join(UPLOAD_DIR, id);
+    const stat = await fsp.stat(filePath);
+    if (!stat.isFile()) throw new Error('not a file');
+    res.writeHead(200, {
+      'Content-Type': imageMimeFromId(id) || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(filePath).pipe(res);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
   }
 }
 
@@ -2592,6 +2748,10 @@ function startServer() {
       if (url.pathname === '/api/backup/drop-source' && req.method === 'POST') {
         await clearKelivoSource(DATA_DIR);
         return sendJson(res, 200, { ok: true });
+      }
+      if (url.pathname === '/api/uploads' && req.method === 'POST') return await handleImageUpload(req, res);
+      if (url.pathname.startsWith('/api/uploads/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        return await serveUpload(url.pathname, req, res);
       }
       if (url.pathname === '/api/models' && req.method === 'POST') return await handleModels(req, res);
       if (url.pathname === '/api/websearch/test' && req.method === 'POST') return await handleWebSearchTest(req, res);

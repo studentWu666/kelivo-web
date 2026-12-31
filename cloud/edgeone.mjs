@@ -8,6 +8,7 @@
 import { getStore } from '@edgeone/pages-blob';
 import { handleCloudRequest } from './app.mjs';
 import { installEdgeOneFetch } from './edgeone-fetch.mjs';
+import { imageMimeFromId } from '../server.mjs';
 
 // Patch global fetch before any request is handled (see edgeone-fetch.mjs).
 installEdgeOneFetch();
@@ -32,6 +33,18 @@ export function edgeoneHandler() {
       },
       async set(text) {
         await blob().set('store.json', text);
+      },
+      async getImage(id) {
+        const buf = await blob().get('img/' + id, { type: 'arrayBuffer' });
+        if (!buf) return null;
+        return { mime: imageMimeFromId(id), base64: Buffer.from(buf).toString('base64') };
+      },
+      async setImage(id, bytes, mime) {
+        const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        // Blob.set accepts ArrayBuffer / Blob / ReadableStream / string — copy out
+        // exactly the view's byte range so Buffer pooling doesn't leak extra bytes.
+        const ab = arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength);
+        await blob().set('img/' + id, ab);
       },
     };
     return handleCloudRequest(request, storage, context.env || {});

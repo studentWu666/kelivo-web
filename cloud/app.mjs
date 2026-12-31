@@ -20,6 +20,11 @@ import {
   chatAnthropic,
   chatGemini,
   planIsActive,
+  hydrateChatImages,
+  decodeImageUpload,
+  imageMetaFromUpload,
+  imageMimeFromId,
+  isValidImageId,
 } from '../server.mjs';
 import { WebToolError, planWebTools, testLocalSearch } from '../web-tools.mjs';
 
@@ -79,7 +84,7 @@ function normalizeStore(raw) {
   };
 }
 
-async function handleChat(request) {
+async function handleChat(request, storage) {
   let payload;
   try {
     payload = await request.json();
@@ -90,6 +95,8 @@ async function handleChat(request) {
   if (!provider || typeof provider !== 'object') return json({ error: '缺少 provider 配置' }, 400);
   if (!model) return json({ error: '缺少模型名称' }, 400);
   if (!Array.isArray(messages) || !messages.length) return json({ error: '没有可发送的消息' }, 400);
+
+  await hydrateChatImages(payload, async (id) => (storage && typeof storage.getImage === 'function' ? await storage.getImage(id) : null));
 
   const encoder = new TextEncoder();
   const controller = new AbortController();
@@ -204,7 +211,7 @@ export async function handleCloudRequest(request, storage, env) {
         name: 'kelivo-web',
         version: VERSION,
         cloud: true,
-        capabilities: { backup: false, webdav: false, store: 'remote' },
+        capabilities: { backup: false, webdav: false, store: 'remote', uploads: true },
       });
     }
 
@@ -268,7 +275,56 @@ export async function handleCloudRequest(request, storage, env) {
       }
     }
 
-    if (pathname === '/api/chat' && method === 'POST') return await handleChat(request);
+    if (pathname === '/api/uploads' && method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: 'Invalid JSON body' }, 400);
+      }
+      let up;
+      try {
+        up = decodeImageUpload(body);
+      } catch (err) {
+        return json({ ok: false, error: String((err && err.message) || err) });
+      }
+      if (!storage || typeof storage.setImage !== 'function') {
+        return json({ ok: false, error: '当前云端存储不支持图片上传' }, 501);
+      }
+      try {
+        await storage.setImage(up.id, up.bytes, up.mime);
+      } catch (err) {
+        return json({ ok: false, error: errorText(err) }, 500);
+      }
+      return json({ ok: true, image: imageMetaFromUpload(up) });
+    }
+
+    if (pathname.startsWith('/api/uploads/') && (method === 'GET' || method === 'HEAD')) {
+      let id = '';
+      try {
+        id = decodeURIComponent(pathname.slice('/api/uploads/'.length));
+      } catch {
+        id = '';
+      }
+      if (!isValidImageId(id)) return json({ error: 'Not found' }, 404);
+      if (!storage || typeof storage.getImage !== 'function') return json({ error: '当前云端存储不支持图片' }, 501);
+      let got = null;
+      try {
+        got = await storage.getImage(id);
+      } catch (err) {
+        return json({ error: errorText(err) }, 500);
+      }
+      if (!got || typeof got.base64 !== 'string' || !got.base64) return json({ error: 'Not found' }, 404);
+      const bytes = Buffer.from(got.base64, 'base64');
+      const headers = {
+        'Content-Type': got.mime || imageMimeFromId(id) || 'application/octet-stream',
+        'Content-Length': String(bytes.length),
+        'Cache-Control': 'private, max-age=31536000, immutable',
+      };
+      return new Response(method === 'HEAD' ? null : bytes, { status: 200, headers });
+    }
+
+    if (pathname === '/api/chat' && method === 'POST') return await handleChat(request, storage);
 
     if (pathname.startsWith('/api/backup/') || pathname.startsWith('/api/webdav/')) {
       return json({ ok: false, error: LOCAL_ONLY_MESSAGE }, 501);

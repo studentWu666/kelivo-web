@@ -26,9 +26,12 @@
       <footer class="composer-area" id="composerArea">
         <div class="composer-wrap">
           <div class="composer" id="composer">
+            <div class="composer-attachments" id="composerAttachments" hidden></div>
             <textarea id="composerInput" rows="1" placeholder="给 AI 发消息…" aria-label="消息"></textarea>
             <div class="composer-row">
               <button class="model-pill" id="modelBtn" data-action="pick-model" type="button" title="切换模型"></button>
+              <button class="attach-btn" id="attachBtn" data-action="pick-image" type="button" title="发送图片（也可以直接粘贴或拖入图片）" aria-label="添加图片"></button>
+              <input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
               <div class="composer-spacer"></div>
               <button class="ctx-pill" id="ctxBtn" data-action="open-context" type="button" title="上下文用量" aria-label="上下文用量" hidden></button>
               <button class="send-btn" id="sendBtn" data-action="send" type="button" aria-label="发送"></button>
