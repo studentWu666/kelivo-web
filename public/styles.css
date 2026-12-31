@@ -623,7 +623,7 @@ a {
   display: grid;
   place-items: center;
   color: var(--text-2);
-  transition: background 0.13s ease, color 0.13s ease;
+  transition: background 0.09s ease, color 0.09s ease, transform 0.09s ease;
   flex: none;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
@@ -633,11 +633,13 @@ a {
     color: var(--text);
   }
 }
-/* Press feedback only: releasing the pointer (or finger) clears the background
-   immediately, instead of leaving a sticky :hover fill on the button. */
-.act-btn:active {
+/* Touch devices with a desktop UA do not reliably fire :active during a tap,
+   so app.js adds .is-pressing on pointerdown and removes it on release. */
+.act-btn:active,
+.act-btn.is-pressing {
   background: var(--active);
   color: var(--text);
+  transform: scale(0.94);
 }
 .act-btn:focus {
   outline: none;
@@ -648,6 +650,8 @@ a {
 }
 .act-btn.done {
   color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+  transform: none;
 }
 .msg-usage-btn {
   display: inline-flex;

@@ -282,13 +282,23 @@ async function* sseData(body) {
 // Store (data/store.json)
 // ---------------------------------------------------------------------------
 
-const EMPTY_STORE = () => ({ settings: {}, providers: [], conversations: [], assistants: [], memoryEntries: [], profileFields: [] });
+const EMPTY_STORE = () => ({ _rev: 0, settings: {}, providers: [], conversations: [], assistants: [], memoryEntries: [], profileFields: [] });
+
+let storeRev = 0;
+function bumpStoreRev(cur) {
+  const next = Math.max(Date.now(), Number(storeRev) + 1, Number(cur || 0) + 1);
+  storeRev = next;
+  return next;
+}
 
 async function loadStore() {
   try {
     const raw = await fsp.readFile(STORE_FILE, 'utf8');
     const j = JSON.parse(raw);
+    const rev = Number(j && j._rev) || 0;
+    if (rev > storeRev) storeRev = rev;
     return {
+      _rev: rev,
       settings: j && typeof j.settings === 'object' && j.settings ? j.settings : {},
       providers: Array.isArray(j && j.providers) ? j.providers : [],
       conversations: Array.isArray(j && j.conversations) ? j.conversations : [],
@@ -314,19 +324,45 @@ function cleanHeaders(obj) {
 }
 
 let writeChain = Promise.resolve();
-function saveStore(data) {
+
+async function writeStoreFile(data) {
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+  await fsp.rename(tmp, STORE_FILE);
+}
+
+function enqueueStoreWrite(fn) {
   // Serialize writes so rapid saves never interleave. A failed write must not
   // poison the chain and block every later save.
-  const task = writeChain.catch(() => {}).then(async () => {
-    await fsp.mkdir(DATA_DIR, { recursive: true });
-    const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-    await fsp.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
-    await fsp.rename(tmp, STORE_FILE);
-  });
+  const task = writeChain.catch(() => {}).then(fn);
   writeChain = task.catch((err) => {
     console.error('[store] write failed:', err.message);
   });
   return task;
+}
+
+function saveStore(data) {
+  return enqueueStoreWrite(async () => {
+    data._rev = bumpStoreRev(data && data._rev);
+    await writeStoreFile(data);
+    return data._rev;
+  });
+}
+
+// Optimistic concurrency: only overwrite when the caller's base revision still
+// matches the file on disk. Concurrent edits get a conflict response instead of
+// silently replacing the other device's messages; the client then 3-way merges.
+function saveStoreIfRev(data, baseRev) {
+  return enqueueStoreWrite(async () => {
+    const current = await loadStore();
+    if (Number(baseRev) !== Number(current._rev)) {
+      return { conflict: true, current };
+    }
+    data._rev = bumpStoreRev(current._rev);
+    await writeStoreFile(data);
+    return { ok: true, _rev: data._rev };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2971,8 +3007,16 @@ function startServer() {
             memoryEntries: Array.isArray(next.memoryEntries) ? next.memoryEntries : [],
             profileFields: Array.isArray(next.profileFields) ? next.profileFields : [],
           };
+          const hasBaseRev = next._rev !== undefined && next._rev !== null && next._rev !== '';
+          if (hasBaseRev) {
+            const result = await saveStoreIfRev(data, next._rev);
+            if (result.conflict) {
+              return sendJson(res, 409, { ok: false, error: 'conflict', _rev: result.current._rev, store: result.current });
+            }
+            return sendJson(res, 200, { ok: true, _rev: result._rev });
+          }
           await saveStore(data);
-          return sendJson(res, 200, { ok: true });
+          return sendJson(res, 200, { ok: true, _rev: data._rev });
         }
         return sendJson(res, 405, { error: 'Method not allowed' });
       }

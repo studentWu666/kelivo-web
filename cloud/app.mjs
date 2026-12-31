@@ -77,6 +77,7 @@ function normalizeStore(raw) {
   }
   if (!j || typeof j !== 'object') j = {};
   return {
+    _rev: Number(j._rev) || 0,
     settings: j.settings && typeof j.settings === 'object' ? j.settings : {},
     providers: Array.isArray(j.providers) ? j.providers : [],
     conversations: Array.isArray(j.conversations) ? j.conversations : [],
@@ -152,7 +153,10 @@ async function handleChat(request, storage) {
         mutate: async (fn) => {
           const current = normalizeStore(await storage.get());
           const out = await fn(current);
-          if (out && out.save) await storage.set(JSON.stringify(current));
+          if (out && out.save) {
+            current._rev = Math.max(Date.now(), Number(current._rev) + 1, 1);
+            await storage.set(JSON.stringify(current));
+          }
           return out;
         },
       });
@@ -248,13 +252,24 @@ export async function handleCloudRequest(request, storage, env) {
           return json({ error: 'Invalid JSON body' }, 400);
         }
         if (!next || typeof next !== 'object') return json({ error: 'Invalid store' }, 400);
+        const hasBaseRev = next._rev !== undefined && next._rev !== null && next._rev !== '';
+        let current = null;
+        try {
+          current = normalizeStore(await storage.get());
+        } catch (err) {
+          current = null;
+        }
+        if (hasBaseRev && current && Number(next._rev) !== Number(current._rev)) {
+          return json({ ok: false, error: 'conflict', _rev: current._rev, store: current }, 409);
+        }
         const data = normalizeStore(next);
+        data._rev = Math.max(Date.now(), Number(current && current._rev) + 1, Number(next._rev) + 1, 1);
         try {
           await storage.set(JSON.stringify(data));
         } catch (err) {
           return json({ error: errorText(err) }, 500);
         }
-        return json({ ok: true });
+        return json({ ok: true, _rev: data._rev });
       }
       return json({ error: 'Method not allowed' }, 405);
     }

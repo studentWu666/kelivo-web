@@ -605,6 +605,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     profileFields: [],
     pendingImages: [], // composer attachments: { key, name, status, previewUrl, id, mime, width, height, size }
     cloud: false, // true when served from a cloud adapter (Workers / EdgeOne): data lives in remote storage
+    storeRev: 0, // last server revision we synced with
+    syncedStore: null, // plain snapshot of the last server state (base for 3-way merges)
+    storeDirty: false, // local changes not yet acknowledged by the server
+    localChangeSeq: 0,
     activeId: null,
     sendingConvId: null,
     activeAssistantId: null,
@@ -1407,44 +1411,394 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   let saveTimer = null;
   let saveRetries = 0;
   let memorySaveEpoch = 0;
+  let storeSaveChain = Promise.resolve();
+  let savingCount = 0;
+
+  // -------------------------------------------------------------------------
+  // Multi-device store sync (optimistic revision + 3-way merge)
+  // -------------------------------------------------------------------------
+
+  function cloneStoreValue(v) {
+    if (v === undefined) return undefined;
+    try {
+      return JSON.parse(JSON.stringify(v));
+    } catch (err) {
+      return v;
+    }
+  }
+
+  function canonicalStoreValue(v) {
+    if (Array.isArray(v)) return v.map(canonicalStoreValue);
+    if (v && typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v).sort()) {
+        if (v[k] !== undefined) out[k] = canonicalStoreValue(v[k]);
+      }
+      return out;
+    }
+    return v;
+  }
+
+  function sameStoreValue(a, b) {
+    if (a === b) return true;
+    return JSON.stringify(canonicalStoreValue(a)) === JSON.stringify(canonicalStoreValue(b));
+  }
+
+  function storeSnapshotOf(src) {
+    const s = src || {};
+    return {
+      settings: cloneStoreValue(s.settings && typeof s.settings === 'object' ? s.settings : {}),
+      providers: cloneStoreValue(Array.isArray(s.providers) ? s.providers : []),
+      conversations: cloneStoreValue(Array.isArray(s.conversations) ? s.conversations : []),
+      assistants: cloneStoreValue(Array.isArray(s.assistants) ? s.assistants : []),
+      memoryEntries: cloneStoreValue(Array.isArray(s.memoryEntries) ? s.memoryEntries : []),
+      profileFields: cloneStoreValue(Array.isArray(s.profileFields) ? s.profileFields : []),
+    };
+  }
+
+  // Recursive 3-way merge: local-only changes win over remote, remote-only
+  // changes are adopted, equal changes stay stable. Conflicts prefer local.
+  function mergeStoreValue3(base, local, remote) {
+    if (sameStoreValue(local, base)) return cloneStoreValue(remote);
+    if (sameStoreValue(remote, base)) return cloneStoreValue(local);
+    const localObj = local && typeof local === 'object' && !Array.isArray(local);
+    const remoteObj = remote && typeof remote === 'object' && !Array.isArray(remote);
+    const baseObj = !base || (typeof base === 'object' && !Array.isArray(base));
+    if (localObj && remoteObj && baseObj) {
+      return mergeStoreObject3(base && typeof base === 'object' ? base : {}, local, remote);
+    }
+    return cloneStoreValue(local);
+  }
+
+  function mergeStoreObject3(base, local, remote) {
+    const out = {};
+    const b = base || {};
+    const l = local || {};
+    const r = remote || {};
+    const keys = new Set([...Object.keys(b), ...Object.keys(l), ...Object.keys(r)]);
+    for (const k of keys) {
+      const bv = b[k];
+      const lv = l[k];
+      const rv = r[k];
+      if (lv === undefined && rv === undefined) continue;
+      if (lv === undefined) {
+        // Local deleted the key: keep it deleted unless remote modified it.
+        if (rv === undefined || sameStoreValue(rv, bv)) continue;
+        out[k] = cloneStoreValue(rv);
+        continue;
+      }
+      if (rv === undefined) {
+        // Remote deleted the key: respect deletion unless local modified it.
+        if (sameStoreValue(lv, bv)) continue;
+        out[k] = cloneStoreValue(lv);
+        continue;
+      }
+      out[k] = mergeStoreValue3(bv, lv, rv);
+    }
+    return out;
+  }
+
+  function entityKeyOf(item) {
+    if (!item || typeof item !== 'object') return '';
+    if (item.id !== undefined && item.id !== null) return String(item.id);
+    return '';
+  }
+
+  // 3-way merge for id-keyed lists (conversations, messages, memory entries...).
+  function mergeIdList3(baseArr, localArr, remoteArr, mergeItem) {
+    const base = Array.isArray(baseArr) ? baseArr : [];
+    const local = Array.isArray(localArr) ? localArr : [];
+    const remote = Array.isArray(remoteArr) ? remoteArr : [];
+    const toMap = (arr) => {
+      const m = new Map();
+      for (const it of arr) {
+        const k = entityKeyOf(it);
+        if (k) m.set(k, it);
+      }
+      return m;
+    };
+    const bm = toMap(base);
+    const lm = toMap(local);
+    const rm = toMap(remote);
+    const out = [];
+    const seen = new Set();
+    const push = (item) => {
+      if (!item) return;
+      const k = entityKeyOf(item);
+      if (k) {
+        if (seen.has(k)) return;
+        seen.add(k);
+      }
+      out.push(item);
+    };
+    for (const b of base) {
+      const k = entityKeyOf(b);
+      if (!k) continue;
+      const l = lm.get(k);
+      const r = rm.get(k);
+      if (l && r) {
+        if (sameStoreValue(l, b)) push(cloneStoreValue(r));
+        else if (sameStoreValue(r, b)) push(cloneStoreValue(l));
+        else push(mergeItem(b, l, r));
+      } else if (l && !r) {
+        if (!sameStoreValue(l, b)) push(cloneStoreValue(l)); // local edit beats remote delete
+      } else if (!l && r) {
+        if (!sameStoreValue(r, b)) push(cloneStoreValue(r)); // remote edit beats local delete
+      }
+    }
+    const addedIds = [];
+    const seenAdd = new Set();
+    for (const r of remote) {
+      const k = entityKeyOf(r);
+      if (k && !bm.has(k) && !seenAdd.has(k)) { seenAdd.add(k); addedIds.push(k); }
+    }
+    for (const l of local) {
+      const k = entityKeyOf(l);
+      if (k && !bm.has(k) && !seenAdd.has(k)) { seenAdd.add(k); addedIds.push(k); }
+    }
+    const added = [];
+    for (const k of addedIds) {
+      const l = lm.get(k);
+      const r = rm.get(k);
+      if (l && r) added.push(sameStoreValue(l, r) ? cloneStoreValue(l) : mergeItem(null, l, r));
+      else added.push(cloneStoreValue(l || r));
+    }
+    added.sort((a, b) => (Number(a && (a.createdAt || a.updatedAt)) || 0) - (Number(b && (b.createdAt || b.updatedAt)) || 0));
+    for (const item of added) push(item);
+    return out;
+  }
+
+  function mergeConversation3(base, local, remote) {
+    const b = base || {};
+    const l = local || {};
+    const r = remote || {};
+    const bNo = Object.assign({}, b);
+    const lNo = Object.assign({}, l);
+    const rNo = Object.assign({}, r);
+    delete bNo.messages;
+    delete lNo.messages;
+    delete rNo.messages;
+    const out = mergeStoreObject3(bNo, lNo, rNo);
+    out.id = l.id || r.id || b.id;
+    out.messages = mergeIdList3(b.messages, l.messages, r.messages, (mb, ml, mr) => mergeStoreObject3(mb || {}, ml || {}, mr || {}));
+    if (Array.isArray(b.contextOps) || Array.isArray(l.contextOps) || Array.isArray(r.contextOps)) {
+      out.contextOps = mergeIdList3(b.contextOps, l.contextOps, r.contextOps, (ob, ol, or) => mergeStoreObject3(ob || {}, ol || {}, or || {}));
+    }
+    out.updatedAt = Math.max(Number(l.updatedAt) || 0, Number(r.updatedAt) || 0, Number(b.updatedAt) || 0);
+    return out;
+  }
+
+  function mergeStores3(base, local, remote) {
+    const b = base || {};
+    return {
+      settings: mergeStoreValue3(b.settings || {}, local.settings || {}, remote.settings || {}),
+      providers: mergeIdList3(b.providers, local.providers, remote.providers, (x, y, z) => mergeStoreObject3(x || {}, y || {}, z || {})),
+      conversations: mergeIdList3(b.conversations, local.conversations, remote.conversations, mergeConversation3),
+      assistants: mergeIdList3(b.assistants, local.assistants, remote.assistants, (x, y, z) => mergeStoreObject3(x || {}, y || {}, z || {})),
+      memoryEntries: mergeIdList3(b.memoryEntries, local.memoryEntries, remote.memoryEntries, (x, y, z) => mergeStoreObject3(x || {}, y || {}, z || {})),
+      profileFields: mergeIdList3(b.profileFields, local.profileFields, remote.profileFields, (x, y, z) => mergeStoreObject3(x || {}, y || {}, z || {})),
+    };
+  }
+
+  // Apply a merged snapshot to live state. During streaming we keep the active
+  // conversation and in-flight assistant message object identities intact so the
+  // SSE loop keeps writing into the same objects the UI renders.
+  function applyMergedStore(merged) {
+    const streamingId = state.sendingConvId ? String(state.sendingConvId) : '';
+    const activeMsgId = state.activeAssistantId ? String(state.activeAssistantId) : '';
+    const prevById = new Map((state.conversations || []).map((c) => [String(c && c.id), c]));
+    const nextConvs = [];
+    for (const mc of merged.conversations || []) {
+      const prev = prevById.get(String(mc && mc.id));
+      const keepIdentity = prev && streamingId && String(prev.id) === streamingId;
+      if (!prev || !keepIdentity) {
+        nextConvs.push(mc);
+        continue;
+      }
+      const prevMsgs = new Map((Array.isArray(prev.messages) ? prev.messages : []).map((m) => [String(m && m.id), m]));
+      const nextMsgs = [];
+      for (const mm of mc.messages || []) {
+        const id = mm && mm.id != null ? String(mm.id) : '';
+        const existing = id ? prevMsgs.get(id) : null;
+        if (existing) {
+          if (id === activeMsgId) {
+            nextMsgs.push(existing);
+          } else {
+            for (const k of Object.keys(existing)) if (!(k in mm)) delete existing[k];
+            Object.assign(existing, cloneStoreValue(mm));
+            nextMsgs.push(existing);
+          }
+        } else {
+          nextMsgs.push(mm);
+        }
+      }
+      if (activeMsgId && !nextMsgs.some((m) => String(m && m.id) === activeMsgId)) {
+        const live = prevMsgs.get(activeMsgId);
+        if (live) nextMsgs.push(live);
+      }
+      for (const k of Object.keys(mc)) {
+        if (k === 'messages') continue;
+        prev[k] = cloneStoreValue(mc[k]);
+      }
+      prev.messages = nextMsgs;
+      nextConvs.push(prev);
+    }
+    if (streamingId) {
+      const prev = prevById.get(streamingId);
+      if (prev && !nextConvs.some((c) => String(c && c.id) === streamingId)) nextConvs.push(prev);
+    }
+
+    state.settings = Object.assign({}, DEFAULT_SETTINGS, merged.settings || {});
+    state.providers = Array.isArray(merged.providers) ? merged.providers : [];
+    state.conversations = nextConvs;
+    state.assistants = (Array.isArray(merged.assistants) ? merged.assistants : []).map(normalizeAssistant);
+    state.memoryEntries = Array.isArray(merged.memoryEntries) ? merged.memoryEntries : [];
+    state.profileFields = Array.isArray(merged.profileFields) ? merged.profileFields : [];
+    normalizeMemoryStore();
+    memCfg();
+    webSearchCfg();
+    compressionDefaults();
+    normalizeCustomTemplates();
+    for (const c of state.conversations) {
+      if (!Array.isArray(c.messages)) c.messages = [];
+      if (isDefaultTitle(c.title)) c.title = DEFAULT_TITLE;
+      if (c.assistantId && !findAssistant(c.assistantId)) c.assistantId = '';
+      if (!Array.isArray(c.contextOps)) c.contextOps = [];
+      convCompression(c);
+      convImageContext(c);
+    }
+    if (state.settings.activeAssistantId && !findAssistant(state.settings.activeAssistantId)) {
+      state.settings.activeAssistantId = '';
+    }
+    const scoped = sortedConversations();
+    if (!state.activeId || !scoped.some((c) => c.id === state.activeId)) {
+      const target = scoped[0] || null;
+      state.activeId = target ? target.id : null;
+      if (state.activeId) localStorage.setItem('kelivo.activeId', state.activeId);
+    }
+    applyTheme();
+    renderAll();
+    if (state.ui.memoryUi) refreshMemoryUi();
+    if (state.ui.assistantDetail) renderAssistantDetail();
+  }
 
   function saveSoon(delay) {
     clearTimeout(saveTimer);
+    state.storeDirty = true;
+    state.localChangeSeq += 1;
     const d = typeof delay === 'number' ? delay : 500;
     // Cloud KV stores rate-limit writes per key; coalesce saves a bit longer there.
     saveTimer = setTimeout(saveNow, state.cloud ? Math.max(d, 1000) : d);
   }
 
-  async function saveNow() {
+  function noteSaveFailure() {
+    state.storeDirty = true;
+    /* offline saves will be retried on the next change */
+    if (state.cloud && saveRetries < 3) {
+      saveRetries += 1;
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveNow, 2500 * saveRetries);
+    }
+  }
+
+  async function doSaveNow() {
+    let epoch = memorySaveEpoch;
+    let attempts = 0;
+    try {
+      while (true) {
+        attempts += 1;
+        const seqAtSend = state.localChangeSeq;
+        const payload = storeSnapshotOf(state);
+        payload._rev = state.storeRev;
+        let res;
+        try {
+          res = await fetch('/api/store', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+        } catch (err) {
+          noteSaveFailure();
+          return;
+        }
+        if (res.status === 409) {
+          let j = null;
+          try { j = await res.json(); } catch (err) { j = null; }
+          if (!j || !j.store || attempts > 6) {
+            noteSaveFailure();
+            return;
+          }
+          const remote = storeSnapshotOf(j.store);
+          const base = state.syncedStore || remote;
+          const localNow = storeSnapshotOf(state);
+          const merged = mergeStores3(base, localNow, remote);
+          state.storeRev = Number(j._rev) || Number(j.store._rev) || state.storeRev;
+          state.syncedStore = remote;
+          applyMergedStore(merged);
+          continue;
+        }
+        if (!res.ok) {
+          noteSaveFailure();
+          return;
+        }
+        let j = null;
+        try { j = await res.json(); } catch (err) { j = null; }
+        if (j && j._rev !== undefined && j._rev !== null) state.storeRev = Number(j._rev) || state.storeRev;
+        state.syncedStore = storeSnapshotOf(payload);
+        saveRetries = 0;
+        // A model tool may have changed memory while this save was in flight.
+        if (epoch !== memorySaveEpoch) {
+          epoch = memorySaveEpoch;
+          continue;
+        }
+        if (state.localChangeSeq === seqAtSend) state.storeDirty = false;
+        else if (!saveTimer) saveSoon(0);
+        return;
+      }
+    } catch (err) {
+      noteSaveFailure();
+    }
+  }
+
+  function saveNow() {
     clearTimeout(saveTimer);
     saveTimer = null;
-    const epoch = memorySaveEpoch;
+    state.storeDirty = true;
+    state.localChangeSeq += 1;
+    savingCount += 1;
+    const task = storeSaveChain.catch(() => {}).then(doSaveNow);
+    storeSaveChain = task.catch(() => {});
+    return task.finally(() => {
+      savingCount = Math.max(0, savingCount - 1);
+    });
+  }
+
+  let storePolling = false;
+  async function pollStoreFromServer() {
+    if (storePolling || state.storeDirty || saveTimer || savingCount > 0) return false;
+    if (state.sendingConvId || state.compressingConvId || state.creatingContinuationId) return false;
+    if (!state.syncedStore) return false;
+    storePolling = true;
     try {
-      const res = await fetch('/api/store', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          settings: state.settings,
-          providers: state.providers,
-          conversations: state.conversations,
-          assistants: state.assistants,
-          memoryEntries: state.memoryEntries,
-          profileFields: state.profileFields,
-        }),
-      });
-      if (!res.ok) throw new Error('save failed (' + res.status + ')');
-      saveRetries = 0;
-      // A model tool may have changed memory while this full-store save was in
-      // flight. Persist the merged client state again instead of letting the
-      // older snapshot overwrite the server-side tool result.
-      if (epoch !== memorySaveEpoch) await saveNow();
+      const res = await fetch('/api/store', { cache: 'no-store' });
+      if (!res.ok) return false;
+      const data = await res.json();
+      const rev = Number(data._rev) || 0;
+      if (!rev || rev === state.storeRev) return false;
+      if (state.storeDirty || saveTimer || savingCount > 0 || state.sendingConvId) return false;
+      const remote = storeSnapshotOf(data);
+      const base = state.syncedStore || remote;
+      const local = storeSnapshotOf(state);
+      const merged = mergeStores3(base, local, remote);
+      state.storeRev = rev;
+      state.syncedStore = remote;
+      applyMergedStore(merged);
+      if (!sameStoreValue(merged, remote)) saveSoon(0);
+      return true;
     } catch (err) {
-      /* offline saves will be retried on the next change */
-      if (state.cloud && saveRetries < 3) {
-        saveRetries += 1;
-        clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveNow, 2500 * saveRetries);
-      }
+      return false;
+    } finally {
+      storePolling = false;
     }
   }
 
@@ -3825,10 +4179,15 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   }
 
   function flashCheck(btn) {
-    const prev = btn.innerHTML;
+    if (!btn) return;
+    if (!btn._flashPrev) btn._flashPrev = btn.innerHTML;
+    if (btn._flashTimer) clearTimeout(btn._flashTimer);
     btn.innerHTML = icon('check', 16);
     btn.classList.add('done');
-    setTimeout(() => {
+    btn._flashTimer = setTimeout(() => {
+      btn._flashTimer = null;
+      const prev = btn._flashPrev || '';
+      delete btn._flashPrev;
       if (!btn.isConnected) return;
       btn.innerHTML = prev;
       btn.classList.remove('done');
@@ -8164,6 +8523,20 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     if ($$('.popover').length) closePopovers();
   }, true);
 
+  // Explicit press feedback for touch devices (tablets report a desktop UA and
+  // do not always apply :active on tap). Add on press, clear on release/cancel.
+  function clearActPress() {
+    $$('.act-btn.is-pressing').forEach((b) => b.classList.remove('is-pressing'));
+  }
+  document.addEventListener('pointerdown', (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('.act-btn') : null;
+    if (btn && !btn.disabled) btn.classList.add('is-pressing');
+  }, true);
+  document.addEventListener('pointerup', clearActPress, true);
+  document.addEventListener('pointercancel', clearActPress, true);
+  window.addEventListener('blur', clearActPress);
+  document.addEventListener('contextmenu', clearActPress, true);
+
   // Keep usage popovers anchored when the window resizes or rotates.
   window.addEventListener('resize', () => {
     const ctxPop = $('.ctx-popover');
@@ -9363,6 +9736,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       const res = await fetch('/api/store');
       if (!res.ok) throw new Error('bad status');
       const data = await res.json();
+      state.storeRev = Number(data._rev) || 0;
+      state.syncedStore = storeSnapshotOf(data);
+      state.storeDirty = false;
       state.settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
       state.providers = Array.isArray(data.providers) ? data.providers : [];
       state.conversations = Array.isArray(data.conversations) ? data.conversations : [];
@@ -9414,6 +9790,14 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     state.ui.stickBottom = true;
     applyTheme();
     renderAll();
+    // Pick up edits made on other devices (tablet / another browser tab).
+    setInterval(() => {
+      if (!document.hidden) pollStoreFromServer();
+    }, state.cloud ? 15000 : 4000);
+    window.addEventListener('focus', () => pollStoreFromServer());
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pollStoreFromServer();
+    });
   }
 
   init();
