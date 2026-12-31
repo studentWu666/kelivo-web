@@ -2772,11 +2772,29 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function contextOpMarkerHtml(op) {
+  function contextBoundaryHtml(op) {
     if (!op || typeof op !== 'object') return '';
+    const isClear = op.kind === 'clear';
+    const covered = Number(op.coveredCount) || (Array.isArray(op.excludedIds) ? op.excludedIds.length : 0);
+    const label = isClear
+      ? (covered ? `以上 ${covered} 条消息已移出上下文 · 以下继续正常发送` : '以上消息已移出上下文 · 以下继续正常发送')
+      : (covered ? `以上 ${covered} 条消息已压缩 · 以下继续正常发送` : '以上历史已压缩 · 以下继续正常发送');
+    return (
+      `<div class="ctx-sep" role="separator" aria-label="${esc(label)}">` +
+      `<span class="ctx-sep-line" aria-hidden="true"></span>` +
+      `<span class="ctx-sep-label"><span class="ctx-sep-dot" aria-hidden="true"></span>${esc(label)}</span>` +
+      `<span class="ctx-sep-line" aria-hidden="true"></span>` +
+      `</div>`
+    );
+  }
+
+  function contextOpMarkerHtml(op, opts) {
+    if (!op || typeof op !== 'object') return '';
+    const boundary = !!(opts && opts.boundary);
     if (op.kind === 'clear') {
       return (
         `<div class="ctx-op" data-op="${esc(op.id || '')}">` +
+        (boundary ? contextBoundaryHtml(op) : '') +
         `<div class="ctx-op-card is-clear">` +
         `<span class="ctx-op-ic">${icon('archive', 15)}</span>` +
         `<span class="ctx-op-main"><span class="ctx-op-title">上下文已清空 · ${Number(op.coveredCount) || 0} 条消息</span>` +
@@ -2791,6 +2809,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const sub = [op.templateName || '', op.model || '', op.inheritedFrom ? '新对话继续' : fmtOpTime(op.createdAt)].filter(Boolean).join(' · ');
     return (
       `<div class="ctx-op" data-op="${esc(op.id || '')}">` +
+      (boundary ? contextBoundaryHtml(op) : '') +
       `<details class="ctx-op-card">` +
       `<summary class="ctx-op-head">` +
       `<span class="ctx-op-ic">${icon('archive', 15)}</span>` +
@@ -2829,7 +2848,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     for (const m of conv.messages) {
       html += messageHtml(m);
       const list = byMsg.get(String(m.id));
-      if (list) html += list.map((op) => contextOpMarkerHtml(op)).join('');
+      if (list) html += list.map((op) => contextOpMarkerHtml(op, { boundary: true })).join('');
     }
     elChatInner.innerHTML = html;
     if (state.ui.stickBottom) scrollToBottom();

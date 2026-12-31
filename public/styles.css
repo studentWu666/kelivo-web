@@ -5667,7 +5667,33 @@ button.cmp-row:hover { background: var(--hover); }
 .pimg.pinned { box-shadow: 0 0 0 1.5px var(--primary); }
 
 /* chat context markers */
-.ctx-op { display: flex; justify-content: center; margin: 10px 0; }
+.ctx-op { display: flex; flex-direction: column; align-items: center; gap: 8px; margin: 10px 0; }
+.ctx-sep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 4px 0 0;
+  color: var(--text-3);
+  user-select: none;
+}
+.ctx-sep-line { flex: 1 1 auto; height: 1px; min-width: 16px; }
+.ctx-sep-line:first-child { background: linear-gradient(90deg, transparent, var(--line-strong)); }
+.ctx-sep-line:last-child { background: linear-gradient(90deg, var(--line-strong), transparent); }
+.ctx-sep-label {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  color: var(--text-3);
+  text-align: center;
+}
+.ctx-sep-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--primary); opacity: 0.65; }
 .ctx-op-card {
   width: min(100%, 560px);
   border: 1px solid var(--line);
