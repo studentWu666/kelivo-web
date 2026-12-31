@@ -453,6 +453,69 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     };
   }
 
+  // Roll context compression / clear state back when messages are removed.
+  // cutIndex: suffix [cutIndex, end) was removed (regenerate / edit), pass
+  // Infinity for a single-message delete (no suffix rewind). editedIds are
+  // messages whose content changed, so summaries covering them are stale.
+  function rollbackContextOps(conv, cutIndex, editedIds) {
+    if (!conv || !Array.isArray(conv.contextOps) || !conv.contextOps.length) return 0;
+    const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+    const pos = new Map();
+    msgs.forEach((m, i) => { if (m && m.id) pos.set(String(m.id), i); });
+    const edited = new Set((editedIds || []).map(String).filter(Boolean));
+    const isNumber = typeof cutIndex === 'number' && Number.isFinite(cutIndex);
+    const limit = isNumber ? cutIndex : Infinity;
+    let removed = 0;
+    const next = [];
+    for (const op of conv.contextOps) {
+      if (!op || typeof op !== 'object') continue;
+      // Inherited top notice describes the parent conversation, not messages
+      // of this one, so rewinding inside this topic leaves it valid.
+      if (op.inheritedFrom) { next.push(op); continue; }
+      const anchor = op.throughMessageId ? String(op.throughMessageId) : '';
+      const ids = Array.isArray(op.excludedIds) ? op.excludedIds.map(String).filter(Boolean) : [];
+      if (isNumber) {
+        if (anchor) {
+          const p = pos.has(anchor) ? pos.get(anchor) : -1;
+          if (p < 0 || p >= limit) { removed++; continue; }
+        }
+        if (edited.size && ((anchor && edited.has(anchor)) || ids.some((id) => edited.has(id)))) {
+          removed++;
+          continue;
+        }
+        const alive = ids.filter((id) => pos.has(id));
+        if (anchor && !alive.length && (op.kind === 'compress' || op.kind === 'clear')) { removed++; continue; }
+        if (alive.length !== ids.length) {
+          op.excludedIds = alive;
+          op.coveredCount = alive.length;
+        }
+        next.push(op);
+        continue;
+      }
+      // Single-message delete: keep the op as long as some covered messages
+      // survive; re-anchor to the last surviving covered message if needed.
+      const alive = ids.filter((id) => pos.has(id));
+      if (ids.length && !alive.length) { removed++; continue; }
+      if (alive.length !== ids.length) {
+        op.excludedIds = alive;
+        op.coveredCount = alive.length;
+      }
+      if (anchor && !pos.has(anchor)) {
+        let best = '';
+        let bestPos = -1;
+        for (const id of alive) {
+          const p = pos.get(id);
+          if (typeof p === 'number' && p > bestPos) { bestPos = p; best = id; }
+        }
+        if (op.kind === 'clear' && !best) { removed++; continue; }
+        op.throughMessageId = best;
+      }
+      next.push(op);
+    }
+    conv.contextOps = next;
+    return removed;
+  }
+
   function contextMessages(conv) {
     const msgs = conv && Array.isArray(conv.messages) ? conv.messages : [];
     const st = activeContextState(conv);
@@ -3638,11 +3701,16 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const idx = conv.messages.findIndex((m) => m.id === mid);
     if (idx < 0) return;
     const target = conv.messages[idx];
+    let cutIndex;
     if (target.role === 'user') {
-      conv.messages.splice(idx + 1);
+      cutIndex = idx + 1;
+      conv.messages.splice(cutIndex);
     } else {
+      cutIndex = idx;
       conv.messages.splice(idx);
     }
+    const rolledBack = rollbackContextOps(conv, cutIndex);
+    if (rolledBack > 0) toast('已回退到该消息，压缩状态已同步回退');
     if (!conv.messages.some((m) => m.role === 'user')) {
       renderChat();
       return;
@@ -3673,7 +3741,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         if (idx < 0) return;
         m.content = text;
         m.createdAt = Date.now();
-        conv.messages.splice(idx + 1);
+        const cutIndex = idx + 1;
+        conv.messages.splice(cutIndex);
+        const rolledBack = rollbackContextOps(conv, cutIndex, [m.id]);
+        if (rolledBack > 0) toast('已回退到该消息，压缩状态已同步回退');
         conv.updatedAt = Date.now();
         if (isDefaultTitle(conv.title)) conv.title = deriveTitle(text || '图片');
         state.ui.stickBottom = true;
@@ -3700,6 +3771,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         const i = conv.messages.findIndex((x) => x.id === mid);
         if (i < 0) return;
         conv.messages.splice(i, 1);
+        rollbackContextOps(conv, Infinity);
         conv.updatedAt = Date.now();
         renderChat();
         renderConvList();
