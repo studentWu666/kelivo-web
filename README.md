@@ -46,6 +46,42 @@ node server.mjs          # 或：npm start
 3. 点 **获取模型** 从提供商直接拉取模型列表（或手动填写模型 ID）
 4. 点 **保存提供商** → 在输入框左下角选模型 → 开聊
 
+### 部署到自己的服务器（Nginx 反向代理 / 宝塔）
+
+如果不想把服务直接监听公网，可以按「Nginx 对外 → Node 只监听 127.0.0.1」的方式部署：
+
+```bash
+git clone https://github.com/studentWu666/kelivo-web.git && cd kelivo-web
+mkdir -p data && printf 'PORT=4174\n' > data/server.env   # data/ 被 .gitignore 忽略，需在服务器上单独创建
+npm run start:prod      # = node --env-file-if-exists=data/server.env server.mjs（需要 Node.js 22.9+ / 20.19+）
+```
+
+- `PORT` 默认是 `4173`：一旦前面还有 Nginx 占着 4173，Node 必须换端口（如上面的 4174），否则两边抢同一端口会 reload 失败；`HOST` 默认 `127.0.0.1`，保持即可，只让 Nginx 对外
+- 较旧的 Node 不支持 `--env-file-if-exists` 时，改用 `PORT=4174 node server.mjs` 或在进程管理器里直接配环境变量
+- Nginx 反代最小示例（流式聊天需要长超时；建议关掉响应缓冲）：
+
+```nginx
+server {
+    listen 4173;
+    server_name your.domain;
+    location / {
+        proxy_pass http://127.0.0.1:4174;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 86400s;   # SSE 流式回复
+        proxy_buffering off;         # 逐 token 立即下发
+    }
+}
+```
+
+> ⚠️ **暴露到局域网 / 公网前必须加访问控制**：本项目没有登录，`GET /api/store` 会返回全部对话、提供商与 API 密钥、WebDAV 凭据；`/api/chat` 与 `/api/webdav/*` 还会让服务端访问你传入的任意 URL（可被当作 SSRF / 代理跳板）。放在反向代理后时请至少加上认证（如 Nginx Basic Auth / IP 白名单）或只通过 VPN / 内网访问，公网访问请再套 HTTPS，不要把明文端口直接映射到公网。
+>
+> 简易 Basic Auth：`htpasswd -c /www/server/panel/vhost/nginx/kelivo_web.htpasswd 用户名`，再在 `location /` 里加 `auth_basic "Kelivo WebUI"; auth_basic_user_file .../kelivo_web.htpasswd;`（`/.well-known/` 留给证书验证，不要继承认证）。
+>
+> 数据目录 `data/` 含明文密钥与备份，建议权限收紧为 `chmod 700 data && chmod 600 data/*.json data/kelivo-source.zip data/server.env`。
+
 ## 功能
 
 **对话**
