@@ -37,6 +37,21 @@ const EMPTY_STORE = () => ({
 const LOCAL_ONLY_MESSAGE =
   '云端版仅保存对话数据到平台存储，暂不支持原版 Kelivo ZIP 备份与 WebDAV（它们依赖本机文件系统与 SQLite）。请在本地运行 node server.mjs 使用这些功能。';
 
+// Node fetch wraps the real socket/DNS/TLS error in err.cause; surface it so
+// cloud logs / SSE errors are actionable instead of a bare "fetch failed".
+function errorText(err) {
+  const parts = [];
+  let cur = err;
+  for (let depth = 0; cur && depth < 4; depth++) {
+    const msg = typeof cur === 'string' ? cur : cur.message || String(cur);
+    const code = cur && cur.code ? String(cur.code) : '';
+    const piece = code && !String(msg).includes(code) ? `${code}: ${msg}` : String(msg);
+    if (piece && !parts.includes(piece)) parts.push(piece);
+    cur = cur && cur.cause;
+  }
+  return parts.join(' <- ') || 'unknown error';
+}
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -136,7 +151,7 @@ async function handleChat(request) {
         write({ type: 'done', aborted: true });
       } else {
         console.error('[chat]', err && err.message ? err.message : err);
-        write({ type: 'error', message: String((err && err.message) || err) });
+        write({ type: 'error', message: errorText(err) });
       }
     } finally {
       if (!closed) {
@@ -193,7 +208,7 @@ export async function handleCloudRequest(request, storage, env) {
         try {
           raw = await storage.get();
         } catch (err) {
-          return json({ error: String((err && err.message) || err) }, 500);
+          return json({ error: errorText(err) }, 500);
         }
         return json(normalizeStore(raw));
       }
@@ -209,7 +224,7 @@ export async function handleCloudRequest(request, storage, env) {
         try {
           await storage.set(JSON.stringify(data));
         } catch (err) {
-          return json({ error: String((err && err.message) || err) }, 500);
+          return json({ error: errorText(err) }, 500);
         }
         return json({ ok: true });
       }
@@ -228,7 +243,7 @@ export async function handleCloudRequest(request, storage, env) {
         const models = await fetchModelIds(body.provider);
         return json({ models });
       } catch (err) {
-        return json({ error: String((err && err.message) || err) }, 502);
+        return json({ error: errorText(err) }, 502);
       }
     }
 
@@ -243,7 +258,7 @@ export async function handleCloudRequest(request, storage, env) {
         const out = await testLocalSearch(body && body.webTools ? body.webTools : body, body && body.query);
         return json({ ok: true, ...out });
       } catch (err) {
-        return json({ ok: false, error: String((err && err.message) || err) });
+        return json({ ok: false, error: errorText(err) });
       }
     }
 
@@ -255,7 +270,7 @@ export async function handleCloudRequest(request, storage, env) {
 
     return json({ error: 'Not found' }, 404);
   } catch (err) {
-    console.error('[cloud-api]', err && err.message ? err.message : err);
-    return json({ error: String((err && err.message) || err) }, 500);
+    console.error('[cloud-api]', errorText(err));
+    return json({ error: errorText(err) }, 500);
   }
 }

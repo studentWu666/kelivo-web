@@ -14,7 +14,7 @@
 | 平台 | 部署方式 | 数据存哪里 | 配置文件 |
 | --- | --- | --- | --- |
 | **Cloudflare Workers** | 点「Deploy to Cloudflare Workers」→ 授权 GitHub → 自动创建 Worker、静态资源与 KV | Workers KV（绑定 `KELIVO_KV`，键 `store`） | `wrangler.jsonc`、`cloud/cloudflare.mjs` |
-| **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间，键 `store.json`） | `edgeone.json`、`cloud-functions/api/[[default]].js` |
+| **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间，键 `store.json`） | `edgeone.json`、`cloud-functions/api/*.js` |
 
 - 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store` 与本地版行为一致（包括三种协议的流式聊天与 Web Search / Web Fetch 工具循环）
 - 云端版把数据存在平台存储里，换设备打开同一个地址即可继续使用；**设置页的「数据备份」会改为云端说明**——原版 Kelivo ZIP 备份的导入 / 导出与 WebDAV 备份依赖本机文件系统与 SQLite，只在本地 `node server.mjs` 运行时可用
@@ -186,7 +186,9 @@ kelivo-web/
 ├─ server.mjs              # 零依赖 HTTP 服务：静态文件、本地存储、聊天代理（SSE）、Kelivo 格式备份读写（也被云端适配复用）
 ├─ cloud/app.mjs           # 云端共用的 /api 处理器：复刻 server.mjs 的聊天/模型/搜索测试，存储层换成 KV/Blob
 ├─ cloud/cloudflare.mjs    # Cloudflare Workers 入口（KV 绑定 + Static Assets）
-├─ cloud-functions/        # EdgeOne Makers 云函数目录（api/[[default]].js → /api/*，使用 Blob 存储）
+├─ cloud/edgeone.mjs       # EdgeOne 云函数共用封装（路由 handler + Blob 存储）
+├─ cloud/edgeone-fetch.mjs # EdgeOne Node 运行时的 fetch 兼容层（基于 node:https，绕开平台出网代理占位符问题）
+├─ cloud-functions/        # EdgeOne Makers 云函数目录（每个接口一个文件：api/chat.js、api/store.js、api/models.js…，使用 Blob 存储）
 ├─ wrangler.jsonc          # Cloudflare Workers 配置（静态资源 public/、nodejs_compat、KELIVO_KV 自动预置）
 ├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数）
 ├─ kelivo-merge.mjs        # 以 data/kelivo-source.zip 为底的差异合并导出（保留附件与原版专属数据）
