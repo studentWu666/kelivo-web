@@ -4373,7 +4373,7 @@ html[data-theme="dark"] .ctx-pill.tone-warn .ctx-pill-pct {
   margin-top: 10px;
   height: 8px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--text) 9%, transparent);
+  background: color-mix(in srgb, var(--text) 13%, transparent);
   overflow: hidden;
 }
 .ctx-bar-fill {
@@ -4382,10 +4382,12 @@ html[data-theme="dark"] .ctx-pill.tone-warn .ctx-pill-pct {
   height: 100%;
   border-radius: 999px;
   overflow: hidden;
+  transition: width 0.18s ease;
 }
 .ctx-seg {
   display: block;
   height: 100%;
+  min-width: 1px;
   border-radius: 2px;
 }
 

@@ -1847,16 +1847,27 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   function contextBarHtml(snap) {
     const b = snap.buckets;
     const order = ['user', 'assistant', 'presets', 'system', 'tools', 'memory', 'draft'];
-    const seg = (k, flexVal) => {
-      const v = Number(b[k] || 0);
+    const seg = (k) => {
+      const v = Math.max(0, Number(b[k] || 0));
       if (v <= 0) return '';
-      return `<span class="ctx-seg" data-bucket="${k}" style="background:${CONTEXT_PALETTE[k]};flex:${flexVal};min-width:3px" title="${esc(k)} ${fmtInt(v)}"></span>`;
+      return `<span class="ctx-seg" data-bucket="${k}" style="background:${CONTEXT_PALETTE[k]};flex:${v} 1 0" title="${esc(k)} ${fmtInt(v)}"></span>`;
     };
-    // The bar shows the composition of the used context (segments add up to
-    // 100% of "已用"), while the pill ring and summary show window occupancy.
+    const usedSum = order.reduce((acc, k) => acc + Math.max(0, Number(b[k] || 0)), 0);
+    const window = snap.window && snap.window > 0 ? snap.window : 0;
+    // The bar spans the full context window: the filled part is used tokens
+    // (segments keep their token proportions) and the rest of the track is
+    // free space, matching the "剩余空间" legend row. Without a window we fall
+    // back to showing the used composition across the whole bar.
+    const total = window > 0 ? Math.max(window, usedSum) : usedSum;
+    if (total <= 0) {
+      return `<div class="ctx-bar" role="img" aria-label="上下文分布：尚未使用"><div class="ctx-bar-fill" style="width:0%"></div></div>`;
+    }
+    const fillPct = Math.max(0, Math.min(100, (usedSum / total) * 100));
+    const freePct = Math.max(0, total - usedSum);
     return (
-      `<div class="ctx-bar" role="img" aria-label="上下文分布"><div class="ctx-bar-fill" style="width:100%">` +
-      order.map((k) => seg(k, `${Number(b[k] || 0)} 1 0`)).join('') +
+      `<div class="ctx-bar" role="img" aria-label="上下文分布：已用 ${esc(fmtPercent(usedSum, total))}，剩余 ${esc(fmtPercent(freePct, total))}">` +
+      `<div class="ctx-bar-fill" style="width:${fillPct.toFixed(2)}%">` +
+      order.map(seg).join('') +
       `</div></div>`
     );
   }
