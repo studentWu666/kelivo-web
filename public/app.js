@@ -2697,6 +2697,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const conv = activeConv();
     const snap = providedSnap || contextSnapshot(conv);
     const last = snap.lastUsage;
+    const ctxProvider = state.providers.find((x) => x.id === snap.providerId) || null;
+    const ctxBrand = resolveBrand(snap.model, ctxProvider);
     let html =
       `<div class="ctx-head">` +
       `<div class="ctx-head-main">` +
@@ -2705,7 +2707,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       `</div>` +
       `<button class="ctx-icon-btn" type="button" data-action="ctx-refresh" title="重新统计" aria-label="重新统计">${icon('rotate-cw', 15)}</button>` +
       `</div>` +
-      `<div class="ctx-model-line">${esc(snap.model || '未选择模型')}${snap.providerName ? `<span class="ctx-model-prov"> · ${esc(snap.providerName)}</span>` : ''}</div>` +
+      `<div class="ctx-model-line">${brandIconHtml(ctxBrand, 13)}<span class="ctx-model-name">${esc(snap.model || '未选择模型')}</span>${snap.providerName ? `<span class="ctx-model-prov"> · ${esc(snap.providerName)}</span>` : ''}</div>` +
       contextBarHtml(snap) +
       `<div class="ctx-legend">${contextRowsHtml(snap)}</div>` +
       `<div class="ctx-divider"></div>` +
@@ -2916,11 +2918,12 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const firstOutputMs = Number(m.firstTokenMs) >= 0 && m.firstTokenMs != null ? Number(m.firstTokenMs) : null;
     const firstResponseMs = Number(m.firstResponseMs) >= 0 && m.firstResponseMs != null ? Number(m.firstResponseMs) : null;
     const speed = durationMs && durationMs > 0 && mu.completion > 0 ? (mu.completion * 1000) / durationMs : null;
+    const tuBrand = resolveBrand(m.model || info.model, info.provider);
 
     let html =
       `<div class="tu-head">` +
       `<div class="tu-head-main"><div class="tu-title">Token 用量详情</div>` +
-      `<div class="tu-sub" title="${esc(m.finishedAt || m.createdAt ? fmtClock(m.finishedAt || m.createdAt) : '')}">${esc(m.model || info.model || '助手')}${m.finishedAt || m.createdAt ? ` · ${esc(fmtShortTime(m.finishedAt || m.createdAt))}` : ''}</div></div>` +
+      `<div class="tu-sub" title="${esc(m.finishedAt || m.createdAt ? fmtClock(m.finishedAt || m.createdAt) : '')}">${brandIconHtml(tuBrand, 12)}<span class="tu-sub-txt">${esc(m.model || info.model || '助手')}${m.finishedAt || m.createdAt ? ` · ${esc(fmtShortTime(m.finishedAt || m.createdAt))}` : ''}</span></div></div>` +
       `<span class="tu-badge${mu.estimated ? ' est' : ''}">${mu.estimated ? '估算' : '来自模型返回'}</span>` +
       `</div>` +
       `<div class="tu-total">` +
@@ -3218,11 +3221,17 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       `${stats}` +
       `</div>`;
 
+    const showModelName = !(asst && asst.useName) && !!m.model;
+    const metaBrand = showModelName
+      ? resolveBrand(m.model, state.providers.find((x) => x.id === m.providerId))
+      : '';
+    const metaLabel = esc(asst && asst.useName ? asst.name || '助手' : m.model || '助手');
+
     return (
       `<article class="msg msg-assistant" data-mid="${m.id}">` +
       `<div class="msg-head">` +
       `<div class="avatar bot${asst && asst.useAvatar ? ' asst-avatar-letter' : ''}">${asst && asst.useAvatar ? esc((asst.name || '助').trim().slice(0, 1).toLowerCase()) : logoSvg(20)}</div>` +
-      `<div class="meta-text"><div class="meta-name">${esc(asst && asst.useName ? asst.name || '助手' : m.model || '助手')}</div><div class="meta-time">${fmtClock(m.createdAt)}</div></div>` +
+      `<div class="meta-text"><div class="meta-name">${brandIconHtml(metaBrand, 14, 'meta-brand')}<span class="meta-label">${metaLabel}</span></div><div class="meta-time">${fmtClock(m.createdAt)}</div></div>` +
       `</div>` +
       think +
       error +
@@ -3366,8 +3375,12 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const info = scopeModelInfo(conv);
     const name = info ? info.model : '选择模型';
     const letter = info ? (info.provider.name || '?').trim().slice(0, 1).toUpperCase() : '?';
+    const brand = info ? resolveBrand(info.model, info.provider) : '';
+    const modelDot = brand
+      ? `<span class="model-dot has-brand">${brandIconHtml(brand, 17)}</span>`
+      : `<span class="model-dot">${esc(letter)}</span>`;
     elModelBtn.innerHTML =
-      `<span class="model-dot">${esc(letter)}</span>` +
+      modelDot +
       `<span class="m-name">${esc(name)}</span>` +
       icon('chevron-down', 15);
 
@@ -4388,12 +4401,15 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     let count = 0;
     for (const p of state.providers) {
       if (!p.models || !p.models.length) continue;
-      html += `<div class="popover-group">${esc(p.name)}</div>`;
+      const pBrand = resolveProviderBrand(p);
+      html += `<div class="popover-group">${brandIconHtml(pBrand, 13)}${esc(p.name)}</div>`;
       for (const m of p.models) {
         const selected = !!(current && current.provider.id === p.id && current.model === m);
+        const mBrand = resolveModelBrand(m) || pBrand;
+        const lead = mBrand ? brandIconHtml(mBrand, 16) : icon('sparkles', 15);
         html +=
           `<button class="popover-item${selected ? ' selected' : ''}" type="button" data-pm="${esc(m)}" data-pid="${p.id}">` +
-          `${icon('sparkles', 15)}<span class="pi-label">${esc(m)}</span>${selected ? icon('check', 16) : ''}` +
+          `${lead}<span class="pi-label">${esc(m)}</span>${selected ? icon('check', 16) : ''}` +
           `</button>`;
         count++;
       }
@@ -5988,9 +6004,11 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         const count = plan ? plan.excludedIds.length : 0;
         const template = templateById(ui.templateId);
         let modelLabel = '选择模型';
+        let modelBrand = '';
         try {
           const mi = compressionModelFor(conv, ui);
           modelLabel = mi.model;
+          modelBrand = resolveBrand(mi.model, mi.provider);
         } catch (err) {
           modelLabel = '未配置模型';
         }
@@ -6015,7 +6033,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
           `<button class="cmp-row" type="button" data-cmp="pick-method"><span class="cmp-row-label">压缩方式</span><span class="cmp-row-val">${esc(COMPRESSION_METHOD_LABELS[ui.method] || '')} ${icon('chevron-right', 15)}</span></button>` +
           nativeNote +
           `<button class="cmp-row" type="button" data-cmp="pick-template"><span class="cmp-row-label">摘要模板</span><span class="cmp-row-val">${esc(template.name)} ${icon('chevron-right', 15)}</span></button>` +
-          `<button class="cmp-row" type="button" data-cmp="pick-model"><span class="cmp-row-label">压缩模型</span><span class="cmp-row-val cmp-model-val">${esc(modelLabel)} ${icon('chevron-right', 15)}</span></button>` +
+          `<button class="cmp-row" type="button" data-cmp="pick-model"><span class="cmp-row-label">压缩模型</span><span class="cmp-row-val cmp-model-val">${brandIconHtml(modelBrand, 14)}${esc(modelLabel)} ${icon('chevron-right', 15)}</span></button>` +
           `<div class="cmp-row cmp-row-plain"><span class="cmp-row-label">在新对话中继续</span>${sw(!!ui.newConversation, 'data-cmp-toggle="newConversation"')}</div>` +
           `</div>` +
           `<div class="cmp-count">压缩 ${count} 条消息</div>` +
@@ -6528,9 +6546,13 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         const more = (p.models || []).length - models.length;
         const fallback =
           p.type === 'gemini' ? 'Google Gemini' : p.type === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容';
+        const pBrand = resolveProviderBrand(p);
+        const badge = pBrand
+          ? `<div class="provider-badge has-brand">${brandIconHtml(pBrand, 22)}</div>`
+          : `<div class="provider-badge">${esc((p.name || '?').trim().slice(0, 1).toUpperCase())}</div>`;
         return (
           `<div class="provider-card">` +
-          `<div class="provider-badge">${esc((p.name || '?').trim().slice(0, 1).toUpperCase())}</div>` +
+          badge +
           `<div class="provider-info">` +
           `<div class="provider-name">${esc(p.name)}</div>` +
           `<div class="provider-url">${esc(p.baseUrl || fallback)}</div>` +
@@ -7649,6 +7671,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
 
   function asstBasicHtml(a) {
     const eff = resolveAssistantModel(a);
+    const chatBrand = eff.model ? resolveBrand(eff.model, eff.provider) : '';
+    const chatModelDot = chatBrand
+      ? `<span class="model-dot has-brand">${brandIconHtml(chatBrand, 17)}</span>`
+      : `<span class="model-dot">${esc((eff.provider ? eff.provider.name : '?').trim().slice(0, 1).toUpperCase())}</span>`;
     const tempFmt = (v) => Number(v).toFixed(2);
     const countFmt = (v) => String(Math.round(Number(v)));
     return (
@@ -7687,7 +7713,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       `<button class="icon-btn" type="button" data-action="asst-reset-model" data-id="${a.id}" title="使用默认模型" aria-label="使用默认模型">${icon('rotate-cw', 17)}</button>` +
       `</div>` +
       `<button class="asst-model-row" type="button" data-action="asst-pick-model" data-id="${a.id}">` +
-      `<span class="model-dot">${esc((eff.provider ? eff.provider.name : '?').trim().slice(0, 1).toUpperCase())}</span>` +
+      chatModelDot +
       `<span class="asst-model-name">${esc(eff.model || '选择模型')}</span>` +
       (eff.isDefault ? `<span class="asst-model-tag">默认</span>` : '') +
       icon('chevron-down', 15) +

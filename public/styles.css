@@ -5786,3 +5786,85 @@ details[open] > .ctx-op-head .ctx-op-chev { transform: rotate(180deg); }
   .cmp-foot { padding: 10px 14px 14px; }
   .cmp-toggle-desc { font-size: 11px; }
 }
+
+/* ==========================================================================
+   AI brand icons — Lobe Icons (@lobehub/icons-static-svg, MIT)
+   Vendored in icons/lobehub/ by tools/sync-lobe-icons.mjs.
+   ========================================================================== */
+.brand-ic {
+  display: inline-block;
+  flex: none;
+  line-height: 1;
+  vertical-align: -0.16em;
+  user-select: none;
+}
+img.brand-ic-color { object-fit: contain; }
+.brand-ic-mono {
+  background-color: currentColor;
+  -webkit-mask-image: var(--brand-icon);
+  mask-image: var(--brand-icon);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+/* Brand mark replaces the letter avatar inside soft chips. */
+.model-dot.has-brand,
+.provider-badge.has-brand {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.provider-badge.has-brand {
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+/* Model picker: provider group headers and model rows */
+.popover-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.popover-group .brand-ic { opacity: 0.92; }
+/* Assistant message header */
+.meta-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+.meta-name .meta-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta-name .meta-brand { color: var(--text-2); }
+/* Context popover */
+.ctx-model-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.ctx-model-line .ctx-model-name,
+.ctx-model-line .ctx-model-prov {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-model-line .brand-ic { color: var(--text-2); }
+/* Token usage popover header */
+.tu-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.tu-sub .tu-sub-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Compression dialog: model row */
+.cmp-row-val .brand-ic { margin-right: 4px; }

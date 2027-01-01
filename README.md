@@ -27,7 +27,7 @@
 也可以在本地验证云端适配：
 
 ```bash
-npm install            # 只为 wrangler 与 @edgeone/pages-blob
+npm install            # 开发工具：wrangler、@edgeone/pages-blob、@lobehub/icons-static-svg（仅同步品牌图标时用）
 npm run dev:cf         # 用 wrangler dev 本地跑 Worker（KV 使用本地模拟）
 ```
 
@@ -102,6 +102,12 @@ server {
 - 多话题：每个助手拥有独立的话题空间（提示词、模型、权限互不影响），话题列表只显示当前助手的话题；自动生成标题、置顶、重命名、删除、全文搜索、记住上次打开的话题
 - 模型切换浮层，每个话题可以单独指定模型
 - **模型与对话** 里可设置系统提示词、温度和默认模型
+
+**AI 品牌图标（Lobe Icons）**
+- 使用 [Lobe Icons](https://icons.lobehub.com/) 官方静态 SVG 包 `@lobehub/icons-static-svg`（MIT）：`tools/sync-lobe-icons.mjs`（`npm run icons:sync`）筛选常用品牌并内置为 `public/icons/lobehub/` 下的本地静态资源，运行时不依赖外网 CDN，离线 / 局域网均可用
+- 解析顺序与 `@lobehub/icons` 的 `ModelIcon` / `ProviderIcon` 关键字表对齐（模型名优先、提供商兜底，匹配 Base URL、名称与模型 ID）：输入栏模型胶囊、模型选择浮层（提供商分组与每个模型）、设置里的提供商卡片、助手详情的聊天模型、助手消息头、上下文浮层、Token 用量弹层、压缩对话框的压缩模型行都会显示对应品牌标识；识别不到的品牌保留原来的首字母圆形徽标
+- 彩色品牌标（DeepSeek、Claude、Gemini、Qwen、Kimi、豆包、智谱、百炼、SiliconFlow 等）直接显示原色 SVG；只有单色标的品牌（OpenAI、Anthropic、Grok、Ollama、LM Studio 等）用 CSS `mask` 跟随 `currentColor`，浅色 / 深色主题都清晰
+- 新增品牌：在 `tools/sync-lobe-icons.mjs` 的 `SLUGS` 列表里加上对应 slug，本地 `npm install` 后运行 `npm run icons:sync` 即可（`public/lobe-icons-manifest.js` 会同步更新）
 
 **网页搜索（Web Search / Web Fetch）**
 - 这两个工具统一列在「设置 → 网页搜索」里管理，不放入助手的「本地工具」列表；每个工具（Web Search、Web Fetch）各有一个总开关，并可分别选择执行方式：**本地**或**云端处理**
@@ -253,10 +259,14 @@ kelivo-web/
 ├─ kelivo-schema.sql       # 原版 Kelivo 数据库（schema v9）的建表/索引/触发器语句，导出 ZIP 时用于建库
 ├─ tools/mock-upstream.mjs # 用于离线测试的 OpenAI 兼容模拟上游
 ├─ tools/mock-webdav.mjs   # 用于离线测试的模拟 WebDAV 服务（PROPFIND/GET/PUT）
+├─ tools/sync-lobe-icons.mjs # 从 @lobehub/icons-static-svg 同步筛选后的 AI 品牌图标与清单
 ├─ public/
 │  ├─ index.html           # 应用外壳
 │  ├─ styles.css           # 设计变量（浅色/深色）+ 全部界面样式
 │  ├─ icons.js             # 内联 SVG 图标集 + Kelivo 三环 Logo
+│  ├─ brand-icons.js       # AI 品牌图标解析（模型 / 提供商 → Lobe 图标）与渲染
+│  ├─ lobe-icons-manifest.js # 自动生成的已内置品牌清单（slug 与彩色变体）
+│  ├─ icons/lobehub/       # 内置的 Lobe 品牌 SVG（彩色 -color.svg + 单色 .svg）
 │  ├─ markdown.js          # Markdown 渲染器 + 代码高亮 + 数学公式接入
 │  ├─ memory-prompts.js    # 原版中文默认记忆提示词模板
 │  ├─ katex/               # 本地内置的 KaTeX（CSS/JS/字体，约 600 KB）

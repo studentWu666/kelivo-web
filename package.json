@@ -8,12 +8,14 @@
     "start:prod": "node --env-file-if-exists=data/server.env server.mjs",
     "dev": "node --watch server.mjs",
     "deploy": "wrangler deploy",
-    "dev:cf": "wrangler dev"
+    "dev:cf": "wrangler dev",
+    "icons:sync": "node tools/sync-lobe-icons.mjs"
   },
   "dependencies": {
     "@edgeone/pages-blob": "^0.0.14"
   },
   "devDependencies": {
+    "@lobehub/icons-static-svg": "^1.107.0",
     "wrangler": "^4.0.0"
   },
   "engines": {
