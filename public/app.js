@@ -630,7 +630,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     sendingConvId: null,
     activeAssistantId: null,
     abort: null,
-    thinkClosed: new Set(), // message ids whose reasoning the user collapsed (default: expanded)
+    thinkOpen: new Set(), // message ids whose reasoning card is currently expanded
+    thinkUserClosed: new Set(), // user manually collapsed: don't auto-expand while streaming
+    thinkUserOpened: new Set(), // user manually expanded: don't auto-collapse when thinking ends
     ui: {
       sidebarOpen: false,
       sidebarCollapsed: false,
@@ -3244,7 +3246,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       String(state.remoteLock.convId) === String(state.activeId) &&
       !!m._startedAt && !m.finishedAt;
     const streaming = m.id === state.activeAssistantId || remoteStreaming;
-    const open = !state.thinkClosed.has(m.id);
+    const open = state.thinkOpen.has(m.id);
 
     let think = '';
     if (m.reasoning) {
@@ -3417,6 +3419,19 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     if (state.ui.stickBottom) scrollToBottom();
   }
 
+  // Expand the thinking card while reasoning streams in (unless the user
+  // explicitly collapsed it), and fold it again once thinking finishes
+  // (unless the user explicitly expanded it).
+  function autoExpandThink(id) {
+    if (state.thinkUserClosed.has(id)) return;
+    state.thinkOpen.add(id);
+  }
+
+  function autoCollapseThink(id) {
+    if (state.thinkUserOpened.has(id)) return;
+    state.thinkOpen.delete(id);
+  }
+
   function replaceMessageDom(conv, m) {
     if (state.activeId !== conv.id) return;
     const el = elChatInner.querySelector(`.msg[data-mid="${m.id}"]`);
@@ -3424,11 +3439,29 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       renderChat();
       return;
     }
+    const prevThink = el.querySelector('.think-body');
+    const prevThinkState = prevThink
+      ? {
+          top: prevThink.scrollTop,
+          atBottom: prevThink.scrollHeight - prevThink.scrollTop - prevThink.clientHeight <= 4,
+        }
+      : null;
     const tmp = document.createElement('div');
     tmp.innerHTML = messageHtml(m).trim();
     const next = tmp.firstElementChild;
     if (!next) return;
     el.replaceWith(next);
+    const thinkBody = next.querySelector('.think-body');
+    if (thinkBody && !thinkBody.hidden) {
+      if (m.id === state.activeAssistantId) {
+        // While streaming, follow the newest reasoning unless the user
+        // scrolled back up to read earlier lines.
+        if (!prevThinkState || prevThinkState.atBottom) thinkBody.scrollTop = thinkBody.scrollHeight;
+        else thinkBody.scrollTop = prevThinkState.top;
+      } else if (prevThinkState) {
+        thinkBody.scrollTop = prevThinkState.top;
+      }
+    }
     if (state.ui.stickBottom) scrollToBottom();
   }
 
@@ -4088,6 +4121,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
               if (am.reasoning && !am.reasoningSeconds) {
                 am.reasoningSeconds = Math.max(0.1, (Date.now() - am._startedAt) / 1000);
               }
+              // Answer text started: the thinking stage is over, fold its card.
+              if (am.reasoning) autoCollapseThink(am.id);
               schedulePaint();
               if (Date.now() - lastStreamSave > 3000) {
                 lastStreamSave = Date.now();
@@ -4097,9 +4132,11 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
           } else if (ev.type === 'reasoning') {
             if (ev.text) {
               am.reasoning += ev.text;
+              autoExpandThink(am.id);
               schedulePaint();
             }
           } else if (ev.type === 'tool_start') {
+            if (am.reasoning) autoCollapseThink(am.id);
             const tools = am.tools || (am.tools = []);
             const inp = ev.input && typeof ev.input === 'object' ? ev.input : {};
             tools.push({
@@ -4236,6 +4273,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       }
       am.durationMs = Math.max(0, Date.now() - am._startedAt);
       delete am._startedAt;
+      // Generation finished: fold the reasoning card unless the user pinned it open.
+      autoCollapseThink(am.id);
       conv.updatedAt = Date.now();
       state.sendingConvId = null;
       state.activeAssistantId = null;
@@ -9057,8 +9096,15 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         break;
       case 'toggle-think': {
         const id = t.dataset.mid;
-        if (state.thinkClosed.has(id)) state.thinkClosed.delete(id);
-        else state.thinkClosed.add(id);
+        if (state.thinkOpen.has(id)) {
+          state.thinkOpen.delete(id);
+          state.thinkUserOpened.delete(id);
+          state.thinkUserClosed.add(id);
+        } else {
+          state.thinkOpen.add(id);
+          state.thinkUserClosed.delete(id);
+          state.thinkUserOpened.add(id);
+        }
         const conv = activeConv();
         const m = conv && conv.messages.find((x) => x.id === id);
         if (m) replaceMessageDom(conv, m);

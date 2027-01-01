@@ -721,8 +721,12 @@ a {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
-  max-height: 340px;
+  /* Show at most 8 lines while thinking streams in; longer reasoning scrolls. */
+  --think-lines: 8;
+  max-height: calc(1.68em * var(--think-lines));
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 /* Typing indicator */

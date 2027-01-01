@@ -89,7 +89,7 @@ server {
 
 **对话**
 - 流式回复（SSE），同时支持 OpenAI 兼容、Anthropic、Google Gemini 三种 API；全部由本地服务代理，没有 CORS 问题
-- 「深度思考」卡片默认展开、点击可折叠，展示 `reasoning_content` / Claude thinking / Gemini thoughts
+- 「深度思考」卡片展示 `reasoning_content` / Claude thinking / Gemini thoughts：模型思考时自动展开，正文区最多显示 8 行、超出后内部滚动并自动跟随最新内容；思考结束开始输出回答后自动收起，完成后的消息默认折叠，点击标题可随时手动展开 / 折叠
 - Markdown 渲染（GFM 常用语法全覆盖）：标题（含 Setext）、列表 / 任务列表、嵌套引用、GitHub Alerts、表格对齐、链接 / 引用式链接 / 自动链接、图片（加载失败有占位提示）、分隔线、`~~删除线~~`、`==高亮==`、转义字符与实体、安全内联 HTML（`<kbd>` `<sup>` `<sub>` `<mark>` `<br>`）、`<details>` 折叠块、行内代码与带语法高亮的代码块（支持嵌套围栏）
 - 数学公式：行内 `$…$` 与块级 `$$…$$` / `\[…\]` 用本地内置的 KaTeX（`public/katex`，MIT 协议，无需联网）渲染
 - 消息操作：复制、编辑并重新发送、重新生成、删除、朗读（浏览器语音合成）
