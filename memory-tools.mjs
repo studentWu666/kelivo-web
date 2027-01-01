@@ -893,12 +893,20 @@ export async function callMemoryModel(modelCfg, prompt, signal) {
   const model = String(cfg.model || '');
   if (!model) throw new Error('未配置记忆模型');
   const base = String(provider.baseUrl || '').trim().replace(/\/+$/, '');
+  const bareOrigin = (() => {
+    try {
+      const u = new URL(base);
+      return !u.pathname || u.pathname === '/';
+    } catch {
+      return false;
+    }
+  })();
   const timeout = AbortSignal.timeout(60000);
   const sig = signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout;
 
   if (type === 'anthropic') {
     let url = base || 'https://api.anthropic.com/v1';
-    if (/^https?:\/\/(api\.)?anthropic\.com$/i.test(url)) url += '/v1';
+    if (bareOrigin || /^https?:\/\/(api\.)?anthropic\.com$/i.test(url)) url += '/v1';
     const resp = await fetch(`${url}/messages`, {
       method: 'POST',
       headers: {
@@ -919,7 +927,8 @@ export async function callMemoryModel(modelCfg, prompt, signal) {
   }
 
   if (type === 'gemini') {
-    const root = base || 'https://generativelanguage.googleapis.com/v1beta';
+    let root = base || 'https://generativelanguage.googleapis.com/v1beta';
+    if (bareOrigin) root += '/v1beta';
     const key = encodeURIComponent(provider.apiKey || '');
     const resp = await fetch(`${root}/models/${encodeURIComponent(model)}:generateContent?key=${key}`, {
       method: 'POST',
@@ -935,7 +944,10 @@ export async function callMemoryModel(modelCfg, prompt, signal) {
   }
 
   let url = base || 'https://api.openai.com/v1';
-  if (!/\/chat\/completions$/.test(url)) url = `${url}/chat/completions`;
+  if (!/\/chat\/completions$/.test(url)) {
+    if (bareOrigin || !base) url += '/v1';
+    url = `${url}/chat/completions`;
+  }
   const headers = { 'Content-Type': 'application/json' };
   if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
   const resp = await fetch(url, {

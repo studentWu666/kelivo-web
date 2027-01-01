@@ -5,7 +5,16 @@
   "cloudFunctions": {
     "nodejs": {
       "maxDuration": 120,
-      "includeFiles": ["cloud/**", "server.mjs", "web-tools.mjs", "kelivo-merge.mjs", "public/**"]
+      "includeFiles": [
+        "cloud/**",
+        "server.mjs",
+        "web-tools.mjs",
+        "kelivo-merge.mjs",
+        "public/**",
+        "memory-tools.mjs",
+        "image-tools.mjs",
+        "kelivo-fetch.mjs"
+      ]
     }
   }
 }

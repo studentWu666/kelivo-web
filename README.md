@@ -16,10 +16,11 @@
 | **Cloudflare Workers** | 点「Deploy to Cloudflare Workers」→ 授权 GitHub → 自动创建 Worker、静态资源与 KV | Workers KV（绑定 `KELIVO_KV`：键 `store` 存数据，`img:<id>` 存聊天图片） | `wrangler.jsonc`、`cloud/cloudflare.mjs` |
 | **EdgeOne Makers** | 点「Deploy to EdgeOne Makers」→ 选仓库与站点后创建项目 | EdgeOne Blob（`kelivo-web` 命名空间：`store.json` 存数据，`img/<id>` 存聊天图片） | `edgeone.json`、`cloud-functions/api/*.js` |
 
-- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store`、`/api/uploads` 与本地版行为一致（包括三种协议的流式聊天、Web Search / Web Fetch 与原版记忆工具循环、图片发送）
+- 两种云端部署共用同一套接口实现（`cloud/app.mjs`）：静态页面来自 `public/`，`/api/chat`、`/api/models`、`/api/websearch/test`、`/api/store`、`/api/uploads` 与本地版行为一致（包括三种协议的流式聊天、Web Search / Web Fetch 与原版记忆工具循环、图片发送）；EdgeOne 的路由文件（`cloud-functions/api/**`）覆盖全部接口，包括 `/api/auth/*` 访问密码接口
+- **Base URL 容错**：OpenAI 兼容 / Anthropic / Gemini 提供商的 Base URL 只填了主机名（例如 `https://relay.example.com/`）时会自动补上 `/v1`（Gemini 为 `/v1beta`）；如果上游返回的是网页（HTML）、空响应或非流式内容，错误信息会明确说明（例如「Base URL 可能遗漏 `/v1`」），不再静默显示空回复；若中转站忽略 `stream: true` 直接返回普通 JSON，也会自动按非流式结果解析
 - 云端版把数据存在平台存储里，换设备打开同一个地址即可继续使用；**设置页的「数据备份」会改为云端说明**——原版 Kelivo ZIP 备份的导入 / 导出与 WebDAV 备份依赖本机文件系统与 SQLite，只在本地 `node server.mjs` 运行时可用
 - Cloudflare KV 在 `wrangler.jsonc` 里只写了绑定名，首次部署时 Wrangler 会自动创建命名空间（Beta 自动预置）；也可以自己在控制台创建后把 `id` 填进去
-- **EdgeOne Makers 的函数超时（SSE 长连接）**：Cloud Functions 默认单次请求最长只能跑 **30 秒**，超时会被平台直接掐断 SSE 连接（表现为回复到一半停住或空回复）。`edgeone.json` 里已设置 `cloudFunctions.nodejs.maxDuration: 120`（免费版上限 120 秒，专业版可到 900 秒），单次回复 / 多轮工具循环最长约 2 分钟；超过仍会被平台中断，此时前端会提示「连接提前中断」而不再静默空白。需要更长回复时请用本地版、Cloudflare，或升级后调高 `maxDuration`
+- **EdgeOne Makers 的函数超时（SSE 长连接）**：Cloud Functions 默认单次请求最长只能跑 **30 秒**，超时会被平台直接掐断 SSE 连接（表现为回复到一半停住或中断）。`edgeone.json` 里已设置 `cloudFunctions.nodejs.maxDuration: 120`（免费版上限 120 秒，专业版可到 900 秒），单次回复 / 多轮工具循环最长约 2 分钟；超过仍会被平台中断，此时前端会提示「连接提前中断」或显示错误，不再静默空白。需要更长回复时请用本地版、Cloudflare，或升级后调高 `maxDuration`
 - SSE 流式本身在 EdgeOne Makers 上可用（实测逐块到达、40 秒静默不断线）；服务端每 10 秒发一条 `: keep-alive` SSE 注释心跳，避免模型长时间思考或抓取网页时被中间代理误判为空闲连接
 - EdgeOne Makers 的云函数请求体上限 6 MB：对话历史特别大时可能触到限制
 - ⚠️ 云端版是给个人自用的：没有多用户隔离，**所有能打开这个地址的人都共用同一份数据**（包括你填的 API 密钥，平台存储里是明文）。可以在部署平台设置环境变量 `KELIVO_PASSWORD` 开启访问密码（输入一次后每台设备长期有效）；请勿把公开地址发给不信任的人，或在里面保存敏感信息

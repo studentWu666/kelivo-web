@@ -217,22 +217,38 @@ function upstreamError(status, text) {
 // Provider URL helpers
 // ---------------------------------------------------------------------------
 
+// True when the URL points at a bare origin (no path, or just "/"). People
+// often paste just the relay's host; OpenAI-compatible APIs actually live
+// under /v1, and hitting /chat/completions on the root returns the relay's
+// HTML dashboard with HTTP 200 instead of an API response.
+function hasNoPath(base) {
+  try {
+    const u = new URL(base);
+    return !u.pathname || u.pathname === '/';
+  } catch {
+    return false;
+  }
+}
+
 function openAiUrls(p) {
-  const base = trimBase(p.baseUrl) || 'https://api.openai.com/v1';
+  let base = trimBase(p.baseUrl) || 'https://api.openai.com/v1';
   if (/\/chat\/completions$/.test(base)) {
     return { chat: base, models: base.replace(/\/chat\/completions$/, '/models') };
   }
+  if (hasNoPath(base)) base += '/v1';
   return { chat: `${base}/chat/completions`, models: `${base}/models` };
 }
 
 function anthropicBase(p) {
   let base = trimBase(p.baseUrl) || 'https://api.anthropic.com/v1';
-  if (/^https?:\/\/(api\.)?anthropic\.com$/i.test(base)) base += '/v1';
+  if (hasNoPath(base)) base += '/v1';
   return base;
 }
 
 function geminiBase(p) {
-  return trimBase(p.baseUrl) || 'https://generativelanguage.googleapis.com/v1beta';
+  let base = trimBase(p.baseUrl) || 'https://generativelanguage.googleapis.com/v1beta';
+  if (hasNoPath(base)) base += '/v1beta';
+  return base;
 }
 
 /**
@@ -275,6 +291,106 @@ async function* sseData(body) {
     } catch {
       /* ignore */
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream response validation
+//
+// A misconfigured Base URL (e.g. missing /v1) usually still answers HTTP 200 —
+// with the relay's HTML dashboard — and yields zero SSE events. Without these
+// checks the whole request "succeeds" with no text, which surfaces as a silent
+// empty assistant reply. Fail loudly with an actionable message instead.
+// ---------------------------------------------------------------------------
+
+function safeUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    for (const k of ['key', 'api_key', 'apikey', 'access_token', 'token']) {
+      if (u.searchParams.has(k)) u.searchParams.set(k, '***');
+    }
+    return u.href;
+  } catch {
+    return String(url || '');
+  }
+}
+
+function isHtmlText(text) {
+  const s = String(text || '');
+  return /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(s) || /<body[\s>]/i.test(s.slice(0, 4000));
+}
+
+function htmlMismatchError(url, status, contentType, text) {
+  const head = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return new Error(
+    `上游返回了一个网页而不是 API 响应（请求地址：${safeUrl(url)}，HTTP ${status}）` +
+      `——请检查提供商的 Base URL 是否填错，例如遗漏了 /v1 或填成了网站首页。` +
+      (head ? `响应开头：${head}` : ''),
+  );
+}
+
+function upstreamUnreadableError(url, status, contentType, text) {
+  const head = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  return new Error(
+    `上游返回了非预期内容（请求地址：${safeUrl(url)}，HTTP ${status}，Content-Type: ${contentType || '未知'}）` +
+      (head ? `：${head}` : ''),
+  );
+}
+
+function emptyReplyError(detail) {
+  return new Error(
+    '上游返回了空回复（没有任何文本内容）' +
+      (detail ? `：${detail}` : '') +
+      '。请检查模型名称、接口地址是否正确，或稍后重试。',
+  );
+}
+
+/**
+ * Inspect a response that was requested as stream:true.
+ * Returns { sse, json }:
+ *   - sse:  async iterable of `data:` payload strings (real SSE)
+ *   - json: parsed body when a relay ignored stream:true and answered JSON
+ * Throws a descriptive error for HTML pages, empty bodies or other junk.
+ */
+async function openUpstreamStream(resp, url) {
+  const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('text/event-stream')) {
+    return { sse: sseData(resp.body), json: null };
+  }
+  const text = await resp.text();
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error(`上游返回了空响应体（HTTP ${resp.status}，请求地址：${safeUrl(url)}）`);
+  if (ct.includes('html') || isHtmlText(trimmed)) throw htmlMismatchError(url, resp.status, ct, trimmed);
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return { sse: null, json: JSON.parse(trimmed) };
+    } catch {
+      /* fall through to SSE-in-text check */
+    }
+  }
+  // Some gateways stream SSE with text/plain or omit the content type.
+  if (/(^|\n)\s*data:\s*/.test(trimmed)) {
+    const payloads = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim())
+      .filter(Boolean);
+    return { sse: (async function* () { yield* payloads; })(), json: null };
+  }
+  throw upstreamUnreadableError(url, resp.status, ct, trimmed);
+}
+
+async function readUpstreamJson(resp, url) {
+  const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+  const text = await resp.text();
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error(`上游返回了空响应体（HTTP ${resp.status}，请求地址：${safeUrl(url)}）`);
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    if (ct.includes('html') || isHtmlText(trimmed)) throw htmlMismatchError(url, resp.status, ct, trimmed);
+    throw upstreamUnreadableError(url, resp.status, ct, trimmed);
   }
 }
 
@@ -646,18 +762,20 @@ export async function fetchModelIds(p) {
   const type = p.type || 'openai';
   if (type === 'anthropic') {
     const base = anthropicBase(p);
-    const r = await fetch(`${base}/models?limit=1000`, {
+    const url = `${base}/models?limit=1000`;
+    const r = await fetch(url, {
       headers: { 'x-api-key': p.apiKey || '', 'anthropic-version': '2023-06-01' },
     });
     if (!r.ok) throw new Error(upstreamError(r.status, await r.text()));
-    const j = await r.json();
+    const j = await readUpstreamJson(r, url);
     return (j.data || []).map((m) => m && m.id).filter(Boolean);
   }
   if (type === 'gemini') {
     const base = geminiBase(p);
-    const r = await fetch(`${base}/models?key=${encodeURIComponent(p.apiKey || '')}&pageSize=1000`);
+    const url = `${base}/models?key=${encodeURIComponent(p.apiKey || '')}&pageSize=1000`;
+    const r = await fetch(url);
     if (!r.ok) throw new Error(upstreamError(r.status, await r.text()));
-    const j = await r.json();
+    const j = await readUpstreamJson(r, url);
     return (j.models || []).map((m) => String((m && m.name) || '').replace(/^models\//, '')).filter(Boolean);
   }
   // OpenAI-compatible
@@ -666,7 +784,7 @@ export async function fetchModelIds(p) {
   if (p.apiKey) headers.Authorization = `Bearer ${p.apiKey}`;
   const r = await fetch(models, { headers });
   if (!r.ok) throw new Error(upstreamError(r.status, await r.text()));
-  const j = await r.json();
+  const j = await readUpstreamJson(r, models);
   const arr = Array.isArray(j) ? j : j.data || j.models || [];
   return arr
     .map((m) => (typeof m === 'string' ? m : m.id || m.name || m.model))
@@ -851,22 +969,37 @@ export async function streamOpenAI(payload, write, signal) {
 
   const post = (body) => fetch(chat, { method: 'POST', headers, body: JSON.stringify(body), signal });
 
+  let sawOutput = false;
+  let finishReason = '';
+  const out = (ev) => {
+    if (ev && (ev.type === 'delta' || ev.type === 'reasoning') && ev.text) sawOutput = true;
+    write(ev);
+  };
+  const handleChunk = (j) => {
+    if (j && j.error) {
+      const msg = (j.error && j.error.message) || (typeof j.error === 'string' ? j.error : 'Upstream error');
+      throw new Error(msg);
+    }
+    const choice = j && j.choices && j.choices[0];
+    if (choice && choice.finish_reason) finishReason = String(choice.finish_reason);
+    emitOpenAiMessage(choice && (choice.delta || choice.message), out);
+    if (j && j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, out);
+  };
+  const ensureOutput = () => {
+    if (sawOutput) return;
+    const why = finishReason && finishReason !== 'stop' ? `finish_reason=${finishReason}` : '';
+    throw emptyReplyError(why);
+  };
+
   // Non-streaming mode (assistant "流式输出" turned off)
   if (payload.stream === false) {
     const body = Object.assign({}, baseBody, { stream: false });
     delete body.stream_options;
     const resp = await post(body);
     if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
-    let j;
-    try {
-      j = await resp.json();
-    } catch {
-      throw new Error('上游服务返回了无法解析的响应');
-    }
-    if (j.error) throw new Error((j.error && j.error.message) || '上游服务返回错误');
-    const choice = j.choices && j.choices[0];
-    emitOpenAiMessage(choice && (choice.message || choice.delta), write);
-    if (j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, write);
+    const j = await readUpstreamJson(resp, chat);
+    handleChunk(j);
+    ensureOutput();
     return;
   }
 
@@ -882,22 +1015,22 @@ export async function streamOpenAI(payload, write, signal) {
     }
   }
 
-  for await (const data of sseData(resp.body)) {
-    if (data === '[DONE]') break;
-    let j;
-    try {
-      j = JSON.parse(data);
-    } catch {
-      continue;
+  const up = await openUpstreamStream(resp, chat);
+  if (up.json) {
+    handleChunk(up.json);
+  } else {
+    for await (const data of up.sse) {
+      if (data === '[DONE]') break;
+      let j;
+      try {
+        j = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      handleChunk(j);
     }
-    if (j.error) {
-      const msg = (j.error && j.error.message) || (typeof j.error === 'string' ? j.error : 'Upstream error');
-      throw new Error(msg);
-    }
-    const choice = j.choices && j.choices[0];
-    emitOpenAiMessage(choice && (choice.delta || choice.message), write);
-    if (j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, write);
   }
+  ensureOutput();
 }
 
 export async function streamAnthropic(payload, write, signal) {
@@ -927,7 +1060,13 @@ export async function streamAnthropic(payload, write, signal) {
   };
   Object.assign(headers, cleanHeaders(payload.customHeaders));
 
-  const resp = await fetch(`${base}/messages`, {
+  let sawOutput = false;
+  const out = (ev) => {
+    if (ev && (ev.type === 'delta' || ev.type === 'reasoning') && ev.text) sawOutput = true;
+    write(ev);
+  };
+  const url = `${base}/messages`;
+  const resp = await fetch(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
@@ -935,28 +1074,34 @@ export async function streamAnthropic(payload, write, signal) {
   });
   if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
 
-  if (payload.stream === false) {
-    let j;
-    try {
-      j = await resp.json();
-    } catch {
-      throw new Error('上游服务返回了无法解析的响应');
-    }
+  const handlePayload = (j) => {
     if (j.type === 'error') throw new Error((j.error && j.error.message) || 'Anthropic 返回错误');
     for (const block of j.content || []) {
-      if (block.type === 'text' && block.text) write({ type: 'delta', text: block.text });
-      else if (block.type === 'thinking' && block.thinking) write({ type: 'reasoning', text: block.thinking });
+      if (block.type === 'text' && block.text) out({ type: 'delta', text: block.text });
+      else if (block.type === 'thinking' && block.thinking) out({ type: 'reasoning', text: block.thinking });
     }
     if (j.usage) {
       const u = {};
       anthropicUsage(j.usage, u);
-      emitAnthropicUsage(u, write);
+      emitAnthropicUsage(u, out);
     }
+  };
+
+  if (payload.stream === false) {
+    const j = await readUpstreamJson(resp, url);
+    handlePayload(j);
+    if (!sawOutput) throw emptyReplyError();
     return;
   }
 
+  const up = await openUpstreamStream(resp, url);
+  if (up.json) {
+    handlePayload(up.json);
+    if (!sawOutput) throw emptyReplyError();
+    return;
+  }
   const acc = {};
-  for await (const data of sseData(resp.body)) {
+  for await (const data of up.sse) {
     let j;
     try {
       j = JSON.parse(data);
@@ -968,20 +1113,21 @@ export async function streamAnthropic(payload, write, signal) {
     }
     if (j.type === 'message_start' && j.message && j.message.usage) {
       anthropicUsage(j.message.usage, acc);
-      emitAnthropicUsage(acc, write);
+      emitAnthropicUsage(acc, out);
     }
     if (j.type === 'content_block_delta' && j.delta) {
-      if (j.delta.type === 'text_delta' && j.delta.text) write({ type: 'delta', text: j.delta.text });
+      if (j.delta.type === 'text_delta' && j.delta.text) out({ type: 'delta', text: j.delta.text });
       else if (j.delta.type === 'thinking_delta' && j.delta.thinking) {
-        write({ type: 'reasoning', text: j.delta.thinking });
+        out({ type: 'reasoning', text: j.delta.thinking });
       }
     }
     if (j.type === 'message_delta' && j.usage) {
       anthropicUsage(j.usage, acc);
-      emitAnthropicUsage(acc, write);
+      emitAnthropicUsage(acc, out);
     }
     if (j.type === 'message_stop') break;
   }
+  if (!sawOutput) throw emptyReplyError();
 }
 
 export async function streamGemini(payload, write, signal) {
@@ -1003,26 +1149,32 @@ export async function streamGemini(payload, write, signal) {
   Object.assign(headers, cleanHeaders(payload.customHeaders));
   const key = encodeURIComponent(provider.apiKey || '');
 
+  let sawOutput = false;
+  const out = (ev) => {
+    if (ev && (ev.type === 'delta' || ev.type === 'reasoning') && ev.text) sawOutput = true;
+    write(ev);
+  };
+  const handleParts = (parts) => {
+    for (const part of parts || []) {
+      if (!part || typeof part.text !== 'string' || !part.text) continue;
+      if (part.thought) out({ type: 'reasoning', text: part.text });
+      else out({ type: 'delta', text: part.text });
+    }
+  };
+  const handlePayload = (j) => {
+    if (j && j.error) throw new Error(j.error.message || 'Gemini 返回错误');
+    const cand = j && j.candidates && j.candidates[0];
+    if (cand && cand.content && Array.isArray(cand.content.parts)) handleParts(cand.content.parts);
+    if (j && j.usageMetadata) emitGeminiUsage(j.usageMetadata, out);
+  };
+
   if (payload.stream === false) {
     const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${key}`;
     const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
     if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
-    let j;
-    try {
-      j = await resp.json();
-    } catch {
-      throw new Error('上游服务返回了无法解析的响应');
-    }
-    if (j.error) throw new Error(j.error.message || 'Gemini 返回错误');
-    const cand = j.candidates && j.candidates[0];
-    if (cand && cand.content && Array.isArray(cand.content.parts)) {
-      for (const part of cand.content.parts) {
-        if (!part || typeof part.text !== 'string' || !part.text) continue;
-        if (part.thought) write({ type: 'reasoning', text: part.text });
-        else write({ type: 'delta', text: part.text });
-      }
-    }
-    if (j.usageMetadata) emitGeminiUsage(j.usageMetadata, write);
+    const j = await readUpstreamJson(resp, url);
+    handlePayload(j);
+    if (!sawOutput) throw emptyReplyError();
     return;
   }
 
@@ -1035,24 +1187,21 @@ export async function streamGemini(payload, write, signal) {
   });
   if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
 
-  for await (const data of sseData(resp.body)) {
-    let j;
-    try {
-      j = JSON.parse(data);
-    } catch {
-      continue;
-    }
-    if (j.error) throw new Error(j.error.message || 'Gemini error');
-    const cand = j.candidates && j.candidates[0];
-    if (cand && cand.content && Array.isArray(cand.content.parts)) {
-      for (const part of cand.content.parts) {
-        if (!part || typeof part.text !== 'string' || !part.text) continue;
-        if (part.thought) write({ type: 'reasoning', text: part.text });
-        else write({ type: 'delta', text: part.text });
+  const up = await openUpstreamStream(resp, url);
+  if (up.json) {
+    handlePayload(up.json);
+  } else {
+    for await (const data of up.sse) {
+      let j;
+      try {
+        j = JSON.parse(data);
+      } catch {
+        continue;
       }
+      handlePayload(j);
     }
-    if (j.usageMetadata) emitGeminiUsage(j.usageMetadata, write);
   }
+  if (!sawOutput) throw emptyReplyError();
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,17 +1379,21 @@ export async function chatOpenAI(payload, write, signal, plan) {
     };
 
     const body = { ...base, messages: msgs };
+    const handleChunk = (j) => {
+      if (j && j.error) {
+        const msg = (j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '上游服务返回错误');
+        throw new Error(msg);
+      }
+      const choice = j && j.choices && j.choices[0];
+      const delta = choice && (choice.delta || choice.message);
+      emitOpenAiMessage(delta, captureWrite);
+      if (delta && Array.isArray(delta.tool_calls)) mergeToolCalls(delta.tool_calls);
+      if (j && j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, innerWrite);
+    };
     if (payload.stream === false) {
       const resp = await post({ ...body, stream: false });
       if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
-      let j;
-      try { j = await resp.json(); } catch { throw new Error('上游服务返回了无法解析的响应'); }
-      if (j.error) throw new Error((j.error && j.error.message) || '上游服务返回错误');
-      const choice = j.choices && j.choices[0];
-      const message = (choice && (choice.message || choice.delta)) || {};
-      emitOpenAiMessage(message, captureWrite);
-      if (Array.isArray(message.tool_calls)) mergeToolCalls(message.tool_calls);
-      if (j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, innerWrite);
+      handleChunk(await readUpstreamJson(resp, chat));
     } else {
       let resp = await post({ ...body, stream: true, stream_options: { include_usage: true } });
       if (!resp.ok) {
@@ -1252,21 +1405,19 @@ export async function chatOpenAI(payload, write, signal, plan) {
           throw new Error(upstreamError(resp.status, text));
         }
       }
-      for await (const data of sseData(resp.body)) {
-        if (data === '[DONE]') break;
-        let j;
-        try { j = JSON.parse(data); } catch { continue; }
-        if (j.error) {
-          const msg = (j.error && j.error.message) || (typeof j.error === 'string' ? j.error : 'Upstream error');
-          throw new Error(msg);
+      const up = await openUpstreamStream(resp, chat);
+      if (up.json) {
+        handleChunk(up.json);
+      } else {
+        for await (const data of up.sse) {
+          if (data === '[DONE]') break;
+          let j;
+          try { j = JSON.parse(data); } catch { continue; }
+          handleChunk(j);
         }
-        const choice = j.choices && j.choices[0];
-        const delta = choice && (choice.delta || choice.message);
-        emitOpenAiMessage(delta, captureWrite);
-        if (delta && Array.isArray(delta.tool_calls)) mergeToolCalls(delta.tool_calls);
-        if (j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, innerWrite);
       }
     }
+    if (!roundContent && !roundReasoning && tcMap.size === 0) throw emptyReplyError();
     usageAdd(totals, roundUsage);
     emitUsageTotals(write, totals);
 
@@ -1327,20 +1478,20 @@ export async function chatAnthropic(payload, write, signal, plan) {
     if (typeof payload.topP === 'number' && Number.isFinite(payload.topP)) body.top_p = Math.min(1, Math.max(0, payload.topP));
     if (toolPlan.tools.length) body.tools = toolPlan.tools;
 
-    const resp = await fetch(`${base}/messages`, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    const url = `${base}/messages`;
+    const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
     if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
 
     const roundUsage = {};
     let roundContent = '';
+    let roundThinking = false;
     const calls = [];
-    if (payload.stream === false) {
-      let j;
-      try { j = await resp.json(); } catch { throw new Error('上游服务返回了无法解析的响应'); }
+    const handleJson = (j) => {
       if (j.type === 'error') throw new Error((j.error && j.error.message) || 'Anthropic 返回错误');
       for (const b of j.content || []) {
         if (!b) continue;
         if (b.type === 'text' && b.text) { write({ type: 'delta', text: b.text }); roundContent += b.text; }
-        else if (b.type === 'thinking' && b.thinking) write({ type: 'reasoning', text: b.thinking });
+        else if (b.type === 'thinking' && b.thinking) { write({ type: 'reasoning', text: b.thinking }); roundThinking = true; }
         else if (b.type === 'tool_use' && (b.name === SEARCH_TOOL_NAME || b.name === FETCH_TOOL_NAME || isMemoryToolName(b.name) || isImageToolName(b.name))) {
           const id = String(b.id || `toolu_${crypto.randomUUID().slice(0, 8)}`);
           const input = b.input && typeof b.input === 'object' ? b.input : {};
@@ -1348,10 +1499,17 @@ export async function chatAnthropic(payload, write, signal, plan) {
         }
       }
       if (j.usage) anthropicUsage(j.usage, roundUsage);
+    };
+    if (payload.stream === false) {
+      handleJson(await readUpstreamJson(resp, url));
     } else {
       const blocks = new Map();
       const orderedIdx = [];
-      for await (const data of sseData(resp.body)) {
+      const up = await openUpstreamStream(resp, url);
+      if (up.json) {
+        handleJson(up.json);
+      } else {
+      for await (const data of up.sse) {
         let j;
         try { j = JSON.parse(data); } catch { continue; }
         if (j.type === 'error') throw new Error((j.error && j.error.message) || 'Anthropic error');
@@ -1375,6 +1533,7 @@ export async function chatAnthropic(payload, write, signal, plan) {
             if (b) b.text += j.delta.text;
           } else if (j.delta.type === 'thinking_delta' && j.delta.thinking) {
             write({ type: 'reasoning', text: j.delta.thinking });
+            roundThinking = true;
           } else if (j.delta.type === 'input_json_delta' && j.delta.partial_json) {
             if (b) b.inputJson += j.delta.partial_json;
           }
@@ -1396,8 +1555,10 @@ export async function chatAnthropic(payload, write, signal, plan) {
         const id = b.id || `toolu_${crypto.randomUUID().slice(0, 8)}`;
         calls.push({ id, name: b.name, args: input, block: { type: 'tool_use', id, name: b.name, input } });
       }
+      }
     }
 
+    if (!roundContent && !roundThinking && !calls.length) throw emptyReplyError();
     if (roundUsage.input !== undefined || roundUsage.output !== undefined) {
       totals.input += Number(roundUsage.input) || 0;
       totals.output += Number(roundUsage.output) || 0;
@@ -1459,10 +1620,12 @@ export async function chatGemini(payload, write, signal, plan) {
     const respParts = [];
     const calls = [];
     let roundText = '';
+    let sawPart = false;
     const handleParts = (parts) => {
       for (const part of parts || []) {
         if (!part || typeof part !== 'object') continue;
         if (typeof part.text === 'string' && part.text) {
+          sawPart = true;
           if (part.thought) write({ type: 'reasoning', text: part.text });
           else { write({ type: 'delta', text: part.text }); roundText += part.text; }
           const clone = { text: part.text };
@@ -1471,6 +1634,7 @@ export async function chatGemini(payload, write, signal, plan) {
           respParts.push(clone);
         }
         if (part.functionCall && part.functionCall.name) {
+          sawPart = true;
           const fc = part.functionCall;
           const clone = { functionCall: { name: fc.name, args: fc.args || {} } };
           if (part.thoughtSignature) clone.thoughtSignature = part.thoughtSignature;
@@ -1482,29 +1646,33 @@ export async function chatGemini(payload, write, signal, plan) {
       }
     };
 
+    const handlePayload = (j) => {
+      if (j && j.error) throw new Error(j.error.message || 'Gemini 返回错误');
+      const cand = j && j.candidates && j.candidates[0];
+      if (cand && cand.content && Array.isArray(cand.content.parts)) handleParts(cand.content.parts);
+      if (j && j.usageMetadata) emitGeminiUsage(j.usageMetadata, innerWrite);
+    };
     if (payload.stream === false) {
       const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${key}`;
       const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
       if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
-      let j;
-      try { j = await resp.json(); } catch { throw new Error('上游服务返回了无法解析的响应'); }
-      if (j.error) throw new Error(j.error.message || 'Gemini 返回错误');
-      const cand = j.candidates && j.candidates[0];
-      if (cand && cand.content && Array.isArray(cand.content.parts)) handleParts(cand.content.parts);
-      if (j.usageMetadata) emitGeminiUsage(j.usageMetadata, innerWrite);
+      handlePayload(await readUpstreamJson(resp, url));
     } else {
       const url = `${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${key}`;
       const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
       if (!resp.ok) throw new Error(upstreamError(resp.status, await resp.text()));
-      for await (const data of sseData(resp.body)) {
-        let j;
-        try { j = JSON.parse(data); } catch { continue; }
-        if (j.error) throw new Error(j.error.message || 'Gemini error');
-        const cand = j.candidates && j.candidates[0];
-        if (cand && cand.content && Array.isArray(cand.content.parts)) handleParts(cand.content.parts);
-        if (j.usageMetadata) emitGeminiUsage(j.usageMetadata, innerWrite);
+      const up = await openUpstreamStream(resp, url);
+      if (up.json) {
+        handlePayload(up.json);
+      } else {
+        for await (const data of up.sse) {
+          let j;
+          try { j = JSON.parse(data); } catch { continue; }
+          handlePayload(j);
+        }
       }
     }
+    if (!sawPart && !calls.length) throw emptyReplyError();
     usageAdd(totals, roundUsage);
     emitUsageTotals(write, totals);
     if (!calls.length) return;
