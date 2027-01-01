@@ -2242,6 +2242,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         }
       }
       const outMsg = { role: m.role, content };
+      if (m.role === 'assistant' && Array.isArray(m.serverToolCalls) && m.serverToolCalls.length) {
+        outMsg.server_tool_calls = m.serverToolCalls;
+      }
       let keptImgs = [];
       if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
         const pol = imgPlan.byMsg.get(String(m.id));
@@ -3021,8 +3024,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     if (!list.length) return '';
     const metaInfo = (t) => {
       const name = String(t.name || '');
-      const isSearch = name === 'search_web';
-      const isFetch = name === 'kelivo_fetch' || name === 'fetch_url';
+      const isDsSearch = name === 'deepseek_web_search';
+      const isDsRead = name === 'deepseek_read_url';
+      const isSearch = name === 'search_web' || isDsSearch;
+      const isFetch = name === 'kelivo_fetch' || name === 'fetch_url' || isDsRead;
       const isLegacyFetch = name === 'fetch_url';
       const isViewImage = name === 'view_image';
       const isRead = name === 'memory_read';
@@ -3038,7 +3043,30 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       let label = '网页搜索';
       let ic = 'search';
       let display = t.query || '';
-      if (isFetch) {
+      if (isDsSearch) {
+        const act = String(t.action || 'search');
+        if (act === 'open_page') {
+          label = '打开网页';
+          ic = 'globe';
+          display = t.title || t.url || '';
+        } else if (act === 'find_in_page') {
+          label = '页内查找';
+          ic = 'search';
+          display = [t.pattern, t.url].filter(Boolean).join(' · ');
+        } else if (act === 'image_search' || act === 'deep_image_search') {
+          label = '图片搜索';
+          ic = 'image';
+          display = t.query || '';
+        } else {
+          label = '联网搜索';
+          ic = 'search';
+          display = t.query || '';
+        }
+      } else if (isDsRead) {
+        label = '阅读链接';
+        ic = 'file-text';
+        display = t.title || t.url || '';
+      } else if (isFetch) {
         label = '网页抓取';
         ic = 'file-text';
         display = t.title || t.url || '';
@@ -3098,6 +3126,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       let meta = '';
       if (t.status === 'running') meta = '进行中…';
       else if (t.status === 'error') meta = t.error || '失败';
+      else if (isDsSearch) meta = t.itemCount != null ? `${t.itemCount} 条来源` : t.summary || '完成';
+      else if (isDsRead) meta = t.status === 'done' ? '已读取' : t.summary || '完成';
       else if (isSearch) meta = t.itemCount != null ? `${t.itemCount} 条结果` : t.summary || '完成';
       else if (isFetch) meta = t.totalLength != null ? `${fmtInt(t.totalLength)} 字符` : t.summary || '完成';
       else if (isViewImage) meta = t.summary || (t.status === 'done' ? '已读取' : '完成');
@@ -3148,15 +3178,54 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   }
 
   // Renders assistant markdown and turns [cite:id] markers into small numbered
-  // links pointing at the matching search_web result.
+  // links pointing at the matching search_web result (or DeepSeek server-tool
+  // annotation, whose code-point ranges are converted to markers first).
   function renderMessageContent(content, m, asst) {
-    let html = renderMarkdown(applyRegexRules(content, asst && asst.regexRules));
+    let text = String(content == null ? '' : content);
     const map = new Map();
+    const itemByUrl = new Map();
     for (const t of (m && m.tools) || []) {
       for (const it of (t && t.items) || []) {
-        if (it && it.id) map.set(String(it.id), it);
+        if (!it) continue;
+        if (it.id) map.set(String(it.id), it);
+        if (it.url && !itemByUrl.has(String(it.url))) itemByUrl.set(String(it.url), it);
       }
     }
+    const annotations = Array.isArray(m && m.annotations) ? m.annotations : [];
+    if (annotations.length && text) {
+      const chars = Array.from(text);
+      const inserts = new Map();
+      const labels = new Map();
+      let autoLabel = 1;
+      let seq = 0;
+      for (const raw of annotations) {
+        const c = raw && (raw.url_citation || raw);
+        if (!c || typeof c.url !== 'string' || !c.url) continue;
+        const url = c.url;
+        let label = labels.get(url);
+        if (!label) {
+          const hit = itemByUrl.get(url);
+          label = hit && hit.index != null ? String(hit.index) : String(autoLabel++);
+          labels.set(url, label);
+        }
+        const rawEnd = Number(c.end_index);
+        const pos = Number.isFinite(rawEnd) ? Math.max(0, Math.min(chars.length, Math.floor(rawEnd))) : chars.length;
+        const id = `an${seq++}`;
+        map.set(id, { url, title: c.title || url, index: label });
+        if (!inserts.has(pos)) inserts.set(pos, []);
+        inserts.get(pos).push(id);
+      }
+      if (inserts.size) {
+        let out = '';
+        for (let i = 0; i <= chars.length; i++) {
+          const ids = inserts.get(i);
+          if (ids) out += ids.map((x) => `[cite:${x}]`).join('');
+          if (i < chars.length) out += chars[i];
+        }
+        text = out;
+      }
+    }
+    let html = renderMarkdown(applyRegexRules(text, asst && asst.regexRules));
     html = html.replace(/\[cite:([A-Za-z0-9_-]+)\]/g, (all, id) => {
       const it = map.get(id);
       if (!it) return '';
@@ -4041,6 +4110,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
               query: inp.query ? String(inp.query) : '',
               url: inp.url ? String(inp.url) : '',
               action: inp.action ? String(inp.action) : '',
+              pattern: inp.pattern ? String(inp.pattern) : '',
               entry_id: inp.entry_id || inp.id ? String(inp.entry_id || inp.id) : '',
               method: inp.method ? String(inp.method) : '',
               max_length: inp.max_length != null ? Number(inp.max_length) : null,
@@ -4081,6 +4151,11 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
             schedulePaint();
             lastStreamSave = 0;
             saveSoon(1200);
+          } else if (ev.type === 'annotations') {
+            if (Array.isArray(ev.annotations) && ev.annotations.length) am.annotations = ev.annotations;
+            schedulePaint();
+          } else if (ev.type === 'server_tool_state') {
+            if (Array.isArray(ev.server_tool_calls) && ev.server_tool_calls.length) am.serverToolCalls = ev.server_tool_calls;
           } else if (ev.type === 'memory_changed') {
             memorySaveEpoch += 1;
             const upsertMemory = (raw) => {
@@ -6699,9 +6774,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       `<li><b>Gemini</b>：google_search 内置搜索，直接返回带引用的答案</li>` +
       `<li><b>Claude</b>（Anthropic 官方接口）：web_search 服务端工具</li>` +
       `<li><b>OpenRouter</b>：openrouter:web_search；<b>通义千问 DashScope</b>：enable_search；<b>智谱</b>、<b>Vercel</b>、<b>MiMo</b>：内置 web_search</li>` +
-      `<li><b>DeepSeek 官方供应商</b>：使用该供应商的 API Key 调用 DeepSeek 官方搜索 API（/v1/tools/search）</li>` +
+      `<li><b>DeepSeek</b>：声明官方服务端工具 <code>deepseek_web_search</code>，由 DeepSeek 服务端完成搜索并返回引用（官方 API 及上游为 DeepSeek 官方 API 的中转站均可用，WebUI 不实际发起搜索请求）</li>` +
       `</ul>` +
-      `<div class="hint">普通 OpenAI 兼容中转或其它模型不支持云端搜索；选中它们时会提示改用本地搜索。</div>` +
+      `<div class="hint">其它普通 OpenAI 兼容中转或模型不支持云端搜索，会提示改用本地搜索。DeepSeek 服务端联网工具暂不能与记忆工具 / view_image 等函数工具同时启用。</div>` +
       `</div>`;
 
     const searchLocal =
@@ -6740,9 +6815,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       `<li><b>Gemini</b>：url_context 工具读取链接内容</li>` +
       `<li><b>Claude</b>（Anthropic 官方接口）：web_fetch 服务端工具</li>` +
       `<li><b>OpenRouter</b>：openrouter:web_fetch</li>` +
-      `<li><b>DeepSeek 官方供应商</b>：调用 DeepSeek 官方抓取 API（/v1/tools/fetch）</li>` +
+      `<li><b>DeepSeek</b>：声明官方服务端工具 <code>deepseek_read_url</code>，由 DeepSeek 服务端阅读消息中的链接（官方 API 及上游为 DeepSeek 官方 API 的中转站均可用）</li>` +
       `</ul>` +
-      `<div class="hint">其它模型不支持云端抓取；选中时会提示改用本地抓取。</div>` +
+      `<div class="hint">其它普通 OpenAI 兼容中转或模型不支持云端抓取，会提示改用本地抓取。</div>` +
       `</div>`;
 
     const fetchLocal =
@@ -6767,7 +6842,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       seg('ws-mode', 'search', searchMode, 'local', '本地搜索') +
       seg('ws-mode', 'search', searchMode, 'cloud', '云端处理') +
       `</div></div>` +
-      `<div class="ws-mode-desc">${searchMode === 'local' ? '本地搜索：WebUI 服务端调用搜索 API，把结果通过 function calling 交给模型，引用以 [cite:id] 标注并渲染成可点击的来源。' : '云端处理：请求里附带供应商原生的搜索工具（DeepSeek 官方供应商则调用 DeepSeek 搜索 API），由云端完成搜索与引用。'}</div>` +
+      `<div class="ws-mode-desc">${searchMode === 'local' ? '本地搜索：WebUI 服务端调用搜索 API，把结果通过 function calling 交给模型，引用以 [cite:id] 标注并渲染成可点击的来源。' : '云端处理：请求里附带供应商原生的服务端工具（如 Gemini google_search、Claude web_search、DeepSeek deepseek_web_search、OpenRouter 等），由云端完成搜索与引用。'}</div>` +
       (searchMode === 'local' ? searchLocal : searchCloud) +
       `</div>` +
       `</div>` +
@@ -6784,7 +6859,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       seg('ws-mode', 'fetch', fetchMode, 'local', '本地抓取') +
       seg('ws-mode', 'fetch', fetchMode, 'cloud', '云端处理') +
       `</div></div>` +
-      `<div class="ws-mode-desc">${fetchMode === 'local' ? '本地抓取：WebUI 服务端按原版 kelivo_fetch 协议抓取网页并返回文本，工具名、参数与返回内容与 APP 端一致。' : '云端处理：请求里附带供应商原生的抓取工具，由模型在云端读取网页。'}</div>` +
+      `<div class="ws-mode-desc">${fetchMode === 'local' ? '本地抓取：WebUI 服务端按原版 kelivo_fetch 协议抓取网页并返回文本，工具名、参数与返回内容与 APP 端一致。' : '云端处理：请求里附带供应商原生的服务端抓取工具（如 Gemini url_context、Claude web_fetch、DeepSeek deepseek_read_url 等），由云端读取网页。'}</div>` +
       (fetchMode === 'local' ? fetchLocal : fetchCloud) +
       `</div>` +
       `</div>` +

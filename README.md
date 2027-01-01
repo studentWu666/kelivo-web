@@ -131,10 +131,10 @@ server {
   - Gemini：`google_search`（搜索）、`url_context`（抓取）
   - Claude（仅 Anthropic 官方接口 `api.anthropic.com`；兼容中转会提示不支持）：`web_search_20250305`、`web_fetch_20250910` 服务端工具
   - OpenRouter：`openrouter:web_search`、`openrouter:web_fetch`；通义千问 DashScope：`enable_search`；智谱、Vercel、MiMo：内置 `web_search`
-  - DeepSeek 官方供应商（baseUrl 或名称 / ID 含 deepseek）：使用该供应商的 API Key 调用 DeepSeek 官方 `/v1/tools/search`、`/v1/tools/fetch`
+  - **DeepSeek**：声明 DeepSeek 官方服务端工具 `deepseek_web_search`（搜索）与 `deepseek_read_url`（阅读消息中的链接），由 DeepSeek 服务端完成搜索、抓取和引用；**WebUI 不实际发起搜索请求**。官方 API 以及上游为 DeepSeek 官方 API 的中转站都可用（Base URL / 名称 / ID 含 deepseek，或当前模型名含 `deepseek` 即会识别，例如通过 New API 使用 `deepseek-v4.1-flash`）。流式返回的 `server_tool_event` 会显示为「联网搜索 / 打开网页 / 页内查找 / 阅读链接」工具卡片并列出 `sources` 来源；最终 `annotations` 会渲染为正文内可点击的编号引用角标；`server_tool_calls` 随消息保存并在下一轮原样回传（保留 `deepseek_read_url` 的 `signature`）。受 DeepSeek 官方限制，声明这些服务端工具时不能同时携带记忆工具、`view_image` 或其它函数工具（会给出明确报错提示）；此时请改用本地搜索或关闭该助手的记忆工具 / 图片回读
   - 其它普通 OpenAI 兼容中转 / 模型不支持云端模式，选中时会给出明确提示并建议改用本地模式
 - 工具调用支持三种协议（OpenAI 兼容流式 / 非流式 tool_calls 多轮循环、Anthropic `tool_use` + `tool_result`、Gemini `functionCall` + `functionResponse`，并保留 thoughtSignature）；最多 8 轮；`search_web`、`kelivo_fetch` 与原版记忆工具共用同一工具循环
-- 回复中会显示工具活动卡片（「网页搜索 · 关键词 · N 条结果」「网页抓取 · 地址 · 字符数」「记忆读取 / 记忆搜索 / 记忆更新 / 记忆修改 / 记忆归档 / 用户画像 / 历史对话搜索」），可展开查看来源列表、抓取卡片带原文链接；`[cite:id]` 会渲染为可点击的编号来源角标；工具记录随消息保存在本地，刷新后仍可查看；多轮请求的 Token 用量会累计汇总
+- 回复中会显示工具活动卡片（「网页搜索 · 关键词 · N 条结果」「网页抓取 · 地址 · 字符数」「联网搜索 / 打开网页 / 页内查找 / 阅读链接」「记忆读取 / 记忆搜索 / 记忆更新 / 记忆修改 / 记忆归档 / 用户画像 / 历史对话搜索」），可展开查看来源列表、抓取卡片带原文链接；`[cite:id]` 或 DeepSeek `annotations` 会渲染为可点击的编号来源角标；工具记录（含 DeepSeek `server_tool_calls` 与引用）随消息保存在本地，刷新后仍可查看；多轮请求的 Token 用量会累计汇总
 - 修改设置后立即作用于下一次回复；本地 / 云端模式会体现在上下文的「工具」分项估算中
 
 **图片输入（视觉模型）**
@@ -213,7 +213,7 @@ server {
 - **已知差异**：
   1. `search_web` 的本地搜索服务由 WebUI 的 Brave / DeepSeek Search 配置驱动，原版 APP 可按设备选择更多搜索后端；工具名、参数与 `items[]` 结构一致，但结果来源和条数由 WebUI 设置决定（没有预合成 `answer` 时不输出该字段）
   2. `kelivo_fetch` 的本地实现是 Node 侧等价实现：参数校验、截断提示、错误格式与输出文本结构对齐原版，但 HTML→Markdown 转换器与原版 `html2md` 并非逐字节相同，复杂页面排版可能有细微差异；`fetch` 请求由 WebUI 服务端发出，受服务器网络与部署平台限制（云端平台可能限制内网 / 部分出网），且默认不再额外拦截本机 / 内网地址以保持原版行为，公网部署请自行加访问控制
-  3. DeepSeek 云端抓取模式复用 `kelivo_fetch` 名称与 schema，但 DeepSeek 接口只接受 URL（仅 GET），`method=POST`、`headers`、`raw` 等原版本地能力不可用；需要完整抓取能力时请选择「本地抓取」
+  3. DeepSeek「云端处理」现在使用官方服务端工具 `deepseek_web_search` / `deepseek_read_url`（不是在客户端调用 `/v1/tools/search`），需要模型支持该能力（官方文档推荐 `deepseek-flash` 等 DeepSeek 模型）；它不能与记忆工具、`view_image` 等函数工具同时启用。原版 APP 的 DeepSeek 云端抓取走 `kelivo_fetch`；WebUI 仍保留「本地搜索 · DeepSeek Search API」方式（需要 DeepSeek 官方 API Key 直接调用 `api.deepseek.com/v1/tools/search`）
   4. 原版的对话临时模式（temporary conversation）与自动后台记忆整理 / Gatekeeper / Extract / Profile Distiller / 流程追踪尚未接入；WebUI 只实现了 `memory_update` 的 Smart Add 判定，不自动从对话中提取记忆
   5. 原版工作区 / 设备工具对应的助手开关在 WebUI 中仍只是占位设置
   6. **上下文压缩**：`自定义压缩` / 自动压缩 / 摘要模板 / 新对话继续 / 压缩记录均按原版交互实现，但「OpenAI 原生压缩」（`/responses/compact` 加密压缩）尚未接入——WebUI 的聊天走 Chat Completions 接口，无法消费加密压缩载荷，选择该项会提示改用「文本摘要」；「包含指令注入」「用摘要匹配世界书关键词」因 WebUI 未接入指令注入 / 世界书，仅保存开关；内置模板中「通用」提示词来自原版数据，代码 / 写作 / 研究 / 角色扮演为依据原版描述编写的等价提示词
@@ -261,7 +261,7 @@ kelivo-web/
 ├─ wrangler.jsonc          # Cloudflare Workers 配置（静态资源 public/、nodejs_compat、KELIVO_KV 自动预置）
 ├─ edgeone.json            # EdgeOne Makers 配置（静态目录 public/、Node 20 云函数、maxDuration 120 秒）
 ├─ kelivo-merge.mjs        # 以 data/kelivo-source.zip 为底的差异合并导出（保留附件与原版专属数据）
-├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、云端原生工具与三家协议工具注册
+├─ web-tools.mjs           # Web Search / Web Fetch：Brave & DeepSeek 搜索、云端原生工具（含 DeepSeek 服务端工具）与三家协议工具注册
 ├─ kelivo-fetch.mjs        # 原版 @kelivo/fetch（kelivo_fetch）协议：参数校验、GET/POST、HTML→Markdown、截断与错误文本
 ├─ memory-tools.mjs        # 原版记忆工具：memory_read/search_profile/update/edit/delete、update_user_profile、chat_search 与旧版工具、Smart Add
 ├─ image-tools.mjs         # 原版 view_image 工具：按图片 id 回读本对话历史图片（限本对话 id，三家协议附带图片结果）

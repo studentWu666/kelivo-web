@@ -118,12 +118,13 @@ export function providerFamily(provider) {
 }
 
 /** Which cloud-native tools this provider can run inside its own API. */
-export function cloudCapabilities(provider) {
+export function cloudCapabilities(provider, model) {
   const p = provider || {};
   const fam = providerFamily(p);
   const host = providerHost(p);
   const id = String(p.id || '').toLowerCase();
   const name = String(p.name || '').toLowerCase();
+  const modelName = String(model || '').toLowerCase();
 
   if (fam === 'gemini') return { search: 'gemini', fetch: 'gemini' };
   if (fam === 'anthropic') {
@@ -149,10 +150,21 @@ export function cloudCapabilities(provider) {
   ) {
     return { search: 'mimo', fetch: null };
   }
-  if (host.includes('deepseek.com') || id.includes('deepseek') || name.includes('deepseek')) {
+  // DeepSeek's server-side web tools (deepseek_web_search / deepseek_read_url)
+  // run inside DeepSeek's own API. Self-hosted relays that forward to the
+  // official DeepSeek API pass them through too, so also detect relayed
+  // DeepSeek models by model name (e.g. deepseek-v4.1-flash via New API).
+  if (
+    host.includes('deepseek.com') || id.includes('deepseek') || name.includes('deepseek') ||
+    /deepseek/i.test(modelName)
+  ) {
     return { search: 'deepseek', fetch: 'deepseek' };
   }
   return { search: null, fetch: null };
+}
+
+function isLocalWebTool(t) {
+  return !!t && !t.serverTool && (t.mode === 'local' || t.backend === 'deepseek');
 }
 
 /**
@@ -162,7 +174,7 @@ export function cloudCapabilities(provider) {
 export function planWebTools(provider, model, webTools) {
   const plan = { search: null, fetch: null, model: String(model || '') };
   if (!webTools || typeof webTools !== 'object') return plan;
-  const caps = cloudCapabilities(provider);
+  const caps = cloudCapabilities(provider, model);
   const local = webTools.local && typeof webTools.local === 'object' ? webTools.local : {};
   const resultSize = Math.min(20, Math.max(1, Math.round(Number(local.resultSize) || 10)));
   const pname = (provider && (provider.name || provider.id)) || '当前供应商';
@@ -191,14 +203,21 @@ export function planWebTools(provider, model, webTools) {
   if (s.enabled) {
     if (s.mode === 'cloud') {
       if (caps.search === 'deepseek') {
-        const apiKey = String((provider && provider.apiKey) || '').trim();
-        if (!apiKey) throw new WebToolError(`${pname} 缺少 API Key，无法使用 DeepSeek 云端搜索。`);
-        plan.search = { mode: 'cloud', backend: 'deepseek', apiKey, resultSize, via: 'cloud', label: 'DeepSeek 云端搜索' };
+        // DeepSeek server-side tool: only declared in `tools`; searching runs
+        // inside DeepSeek's service and the client never executes a tool.
+        plan.search = {
+          mode: 'cloud',
+          backend: 'deepseek',
+          serverTool: 'deepseek_web_search',
+          native: 'deepseek',
+          via: 'cloud',
+          label: 'DeepSeek 联网搜索',
+        };
       } else if (caps.search) {
         plan.search = { mode: 'cloud', native: caps.search, via: 'cloud', label: '云端搜索' };
       } else {
         throw new WebToolError(
-          `当前模型（${pname} / ${String(model || '未知模型')}）不支持云端网页搜索。请到「设置 → 网页搜索」把执行方式改成「本地搜索」（Brave / DeepSeek Search API），或换用支持云端搜索的模型（如 Gemini、Claude 官方、OpenRouter 等）。`
+          `当前模型（${pname} / ${String(model || '未知模型')}）不支持云端网页搜索。请到「设置 → 网页搜索」把执行方式改成「本地搜索」（Brave / DeepSeek Search API），或换用支持云端搜索的模型（如 Gemini、Claude 官方、DeepSeek、OpenRouter 等）。`
         );
       }
     } else {
@@ -210,14 +229,19 @@ export function planWebTools(provider, model, webTools) {
   if (f.enabled) {
     if (f.mode === 'cloud') {
       if (caps.fetch === 'deepseek') {
-        const apiKey = String((provider && provider.apiKey) || '').trim();
-        if (!apiKey) throw new WebToolError(`${pname} 缺少 API Key，无法使用 DeepSeek 云端抓取。`);
-        plan.fetch = { mode: 'cloud', backend: 'deepseek', apiKey, via: 'cloud', label: 'DeepSeek 云端抓取' };
+        plan.fetch = {
+          mode: 'cloud',
+          backend: 'deepseek',
+          serverTool: 'deepseek_read_url',
+          native: 'deepseek',
+          via: 'cloud',
+          label: 'DeepSeek 阅读链接',
+        };
       } else if (caps.fetch) {
         plan.fetch = { mode: 'cloud', native: caps.fetch, via: 'cloud', label: '云端抓取' };
       } else {
         throw new WebToolError(
-          `当前模型（${pname} / ${String(model || '未知模型')}）不支持云端网页抓取。请到「设置 → 网页搜索」把 Web Fetch 改成「本地抓取」，或换用支持云端抓取的模型（如 Gemini、Claude 官方、OpenRouter 等）。`
+          `当前模型（${pname} / ${String(model || '未知模型')}）不支持云端网页抓取。请到「设置 → 网页搜索」把 Web Fetch 改成「本地抓取」，或换用支持云端抓取的模型（如 Gemini、Claude 官方、DeepSeek、OpenRouter 等）。`
         );
       }
     } else {
@@ -232,22 +256,24 @@ export function planWebTools(provider, model, webTools) {
 // ---------------------------------------------------------------------------
 
 export function isFunctionToolPlan(plan) {
-  const fnSearch = !!plan.search && (plan.search.mode === 'local' || plan.search.backend === 'deepseek');
-  const fnFetch = !!plan.fetch && (plan.fetch.mode === 'local' || plan.fetch.backend === 'deepseek');
+  const fnSearch = isLocalWebTool(plan.search);
+  const fnFetch = isLocalWebTool(plan.fetch);
   return fnSearch || fnFetch || isMemoryToolPlan(plan) || !!plan.image;
 }
 
 export function needsSearchSystemPrompt(plan) {
-  return !!plan.search && (plan.search.mode === 'local' || plan.search.backend === 'deepseek');
+  return isLocalWebTool(plan.search);
 }
 
 /** OpenAI Chat Completions: tools array + extra top-level body fields. */
 export function openAiToolPlan(plan) {
   const tools = [];
   const bodyExtra = {};
+  const serverTools = [];
   const s = plan.search;
   if (s) {
-    if (s.mode === 'local' || s.backend === 'deepseek') tools.push(searchToolDefinition());
+    if (s.serverTool) serverTools.push({ type: s.serverTool });
+    else if (isLocalWebTool(s)) tools.push(searchToolDefinition());
     else if (s.native === 'openrouter') tools.push({ type: 'openrouter:web_search' });
     else if (s.native === 'zhipu') tools.push({ type: 'web_search', web_search: { enable: true, search_result: true } });
     else if (s.native === 'mimo') tools.push({ type: 'web_search' });
@@ -256,11 +282,23 @@ export function openAiToolPlan(plan) {
   }
   const f = plan.fetch;
   if (f) {
-    if (f.mode === 'local' || f.backend === 'deepseek') tools.push(fetchToolDefinition());
+    if (f.serverTool) serverTools.push({ type: f.serverTool });
+    else if (isLocalWebTool(f)) tools.push(fetchToolDefinition());
     else if (f.native === 'openrouter') tools.push({ type: 'openrouter:web_fetch' });
   }
   if (isMemoryToolPlan(plan)) tools.push(...memoryToolDefinitions(plan.memory));
   if (plan.image) tools.push(viewImageDefinition());
+  if (serverTools.length) {
+    // DeepSeek docs: other tools (function tools, memory, view_image, …) cannot
+    // be mixed with deepseek_web_search / deepseek_read_url yet.
+    if (tools.length) {
+      throw new WebToolError(
+        'DeepSeek 服务端联网工具（deepseek_web_search / deepseek_read_url）暂不能与记忆工具、view_image 或其他函数工具同时启用。' +
+          '请在「设置 → 网页搜索」把 DeepSeek 搜索/抓取改为「本地搜索」，或关闭该助手的记忆工具与图片回读后重试。'
+      );
+    }
+    tools.push(...serverTools);
+  }
   return { tools, bodyExtra };
 }
 
@@ -268,7 +306,7 @@ export function anthropicToolPlan(plan) {
   const tools = [];
   const s = plan.search;
   if (s) {
-    if (s.mode === 'local' || s.backend === 'deepseek') {
+    if (isLocalWebTool(s)) {
       tools.push({
         name: SEARCH_TOOL_NAME,
         description: SEARCH_TOOL_DESCRIPTION,
@@ -280,7 +318,7 @@ export function anthropicToolPlan(plan) {
   }
   const f = plan.fetch;
   if (f) {
-    if (f.mode === 'local' || f.backend === 'deepseek') {
+    if (isLocalWebTool(f)) {
       tools.push({
         name: FETCH_TOOL_NAME,
         description: FETCH_TOOL_DESCRIPTION,
@@ -307,7 +345,7 @@ export function geminiToolPlan(plan) {
   const declarations = [];
   const s = plan.search;
   if (s) {
-    if (s.mode === 'local' || s.backend === 'deepseek') {
+    if (isLocalWebTool(s)) {
       declarations.push({
         name: SEARCH_TOOL_NAME,
         description: SEARCH_TOOL_DESCRIPTION,
@@ -323,7 +361,7 @@ export function geminiToolPlan(plan) {
   }
   const f = plan.fetch;
   if (f) {
-    if (f.mode === 'local' || f.backend === 'deepseek') {
+    if (isLocalWebTool(f)) {
       declarations.push({
         name: FETCH_TOOL_NAME,
         description: FETCH_TOOL_DESCRIPTION,
@@ -762,7 +800,7 @@ const fetchCache = new Map(); // key -> { page, at }
 async function fetchPageForPlan(plan, url, signal) {
   const f = plan.fetch;
   if (!f) throw new Error('Web Fetch 未启用');
-  if (f.mode === 'cloud' && f.backend === 'deepseek') {
+  if (f.mode === 'cloud' && f.backend === 'deepseek' && !f.serverTool) {
     // DeepSeek's fetch API reads the page in the cloud; still validate URL shape.
     validateHttpUrl(url);
     return deepseekFetch(validateHttpUrl(url), f.apiKey, signal);
@@ -853,7 +891,7 @@ export async function executeWebTool(plan, name, args, signal) {
       const msg = 'Web Fetch is not enabled';
       return { ok: false, error: msg, content: `Invalid argument(s): ${msg}` };
     }
-    const isCloudDeepseek = plan.fetch.mode === 'cloud' && plan.fetch.backend === 'deepseek';
+    const isCloudDeepseek = plan.fetch.mode === 'cloud' && plan.fetch.backend === 'deepseek' && !plan.fetch.serverTool;
     if (!isCloudDeepseek) {
       // Native @kelivo/fetch protocol: exact parameters, output text and errors.
       return executeKelivoFetch(a, signal);

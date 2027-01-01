@@ -817,12 +817,18 @@ function normalizeMessages(messages) {
   for (const m of messages || []) {
     if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
     const content = typeof m.content === 'string' ? m.content : '';
+    const serverToolCalls =
+      m.role === 'assistant' && Array.isArray(m.server_tool_calls) && m.server_tool_calls.length
+        ? m.server_tool_calls
+        : null;
     const images =
       m.role === 'user' && Array.isArray(m._images)
         ? m._images.filter((i) => i && typeof i.data === 'string' && i.data && /^image\//.test(String(i.mime || '')))
         : [];
-    if (!content && !images.length) continue;
-    out.push({ role: m.role, content, images });
+    if (!content && !images.length && !serverToolCalls) continue;
+    const item = { role: m.role, content, images };
+    if (serverToolCalls) item.server_tool_calls = serverToolCalls;
+    out.push(item);
   }
   return out;
 }
@@ -830,13 +836,19 @@ function normalizeMessages(messages) {
 // ---- multimodal message builders (per protocol) ----------------------------
 
 function toOpenAiMessage(m) {
-  if (!m.images || !m.images.length) return { role: m.role, content: m.content };
+  const base = { role: m.role, content: m.content };
+  // DeepSeek server-tool history (read_link signatures etc.) must be echoed
+  // back verbatim on later turns so previously read pages stay in context.
+  if (m.role === 'assistant' && Array.isArray(m.server_tool_calls) && m.server_tool_calls.length) {
+    base.server_tool_calls = m.server_tool_calls;
+  }
+  if (!m.images || !m.images.length) return base;
   const parts = [];
   if (m.content) parts.push({ type: 'text', text: m.content });
   for (const img of m.images) {
     parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.data}` } });
   }
-  return { role: m.role, content: parts };
+  return { ...base, content: parts };
 }
 
 function toAnthropicMessage(m) {
@@ -1319,6 +1331,140 @@ function withToolSystemPrompt(system, plan) {
   return withCitationsPrompt(system, plan);
 }
 
+// ---------------------------------------------------------------------------
+// DeepSeek server-side web tools (deepseek_web_search / deepseek_read_url)
+//
+// Declared in `tools`, executed inside DeepSeek's API. Chat Completions streams
+// their progress through choice.server_tool_event and sends the final
+// server_tool_calls + annotations on the last delta. Translate them into the
+// same tool_start/tool_end cards used for local function tools, plus an
+// `annotations` event the frontend uses to render inline citations.
+// ---------------------------------------------------------------------------
+
+function deepSeekServerToolName(call) {
+  const type = String((call && call.type) || '');
+  if (type === 'deepseek_web_search' || type === 'deepseek_read_url') return type;
+  const kind = String((call && call.kind) || '');
+  if (kind === 'read_link') return 'deepseek_read_url';
+  return 'deepseek_web_search';
+}
+
+function deepSeekServerToolInput(call) {
+  const action = call && call.action && typeof call.action === 'object' ? call.action : {};
+  const type = String(action.type || '');
+  if (type === 'search' || Array.isArray(action.queries)) {
+    const queries = Array.isArray(action.queries) ? action.queries.map((q) => String(q || '')).filter(Boolean) : [];
+    return { action: 'search', query: queries.join(' · ') };
+  }
+  if (type === 'read_link') return { action: 'read_link', url: String(action.url || (call && call.page && call.page.url) || '') };
+  if (type === 'open_page') return { action: 'open_page', url: String(action.url || (call && call.page && call.page.url) || '') };
+  if (type === 'find_in_page') return { action: 'find_in_page', url: String(action.url || ''), pattern: String(action.pattern || '') };
+  if (type === 'image_search' || type === 'deep_image_search') return { action: type, query: '' };
+  if (type) return { action: type, url: String(action.url || '') };
+  return { action: String((call && call.kind) || 'search'), url: String((call && call.page && call.page.url) || '') };
+}
+
+function deepSeekServerToolInfo(call) {
+  const name = deepSeekServerToolName(call);
+  const kind = String((call && call.kind) || '');
+  let label = 'DeepSeek 联网搜索';
+  if (name === 'deepseek_read_url') label = 'DeepSeek 阅读链接';
+  else if (kind === 'deep_search' || kind === 'deep_image_search') label = 'DeepSeek 深度搜索';
+  return { name, label, input: deepSeekServerToolInput(call), started: false };
+}
+
+function newDeepSeekServerState() {
+  return { tools: new Map(), ended: new Set() };
+}
+
+function emitDeepSeekServerToolStart(call, write, state) {
+  if (!call || !call.id) return;
+  const id = String(call.id);
+  let info = state.tools.get(id);
+  if (!info) {
+    info = deepSeekServerToolInfo(call);
+    state.tools.set(id, info);
+  }
+  if (info.started) return;
+  info.started = true;
+  write({ type: 'tool_start', id, name: info.name, via: 'cloud', label: info.label, input: info.input });
+}
+
+function emitDeepSeekServerToolEnd(call, write, state) {
+  if (!call || !call.id) return;
+  const id = String(call.id);
+  if (state.ended.has(id)) return;
+  let info = state.tools.get(id);
+  if (!info) {
+    info = deepSeekServerToolInfo(call);
+    state.tools.set(id, info);
+  }
+  if (!info.started) {
+    info.started = true;
+    write({ type: 'tool_start', id, name: info.name, via: 'cloud', label: info.label, input: info.input });
+  }
+  state.ended.add(id);
+  const status = String(call.status || (call.error ? 'failed' : 'completed'));
+  const ok = status !== 'failed' && !call.error;
+  const ev = { type: 'tool_end', id, name: info.name, ok, summary: '', error: '' };
+  const sources = Array.isArray(call.sources) ? call.sources : [];
+  if (!ok) {
+    const err = call.error && (call.error.code || call.error.message) ? String(call.error.code || call.error.message) : '调用失败';
+    ev.error = err;
+    ev.summary = err;
+  } else if (sources.length) {
+    const items = sources.map((src, i) => ({
+      index: i + 1,
+      id: `${id}_${i}`,
+      title: String((src && (src.title || src.url)) || ''),
+      url: String((src && src.url) || ''),
+      text: String((src && src.snippet) || ''),
+    }));
+    ev.items = items;
+    ev.itemCount = items.length;
+    ev.summary = `${items.length} 条来源`;
+  } else if (call.page && (call.page.url || call.page.title)) {
+    ev.title = String(call.page.title || '');
+    ev.url = String(call.page.url || '');
+    ev.summary = call.page.title ? String(call.page.title).slice(0, 120) : '已读取';
+  } else {
+    ev.summary = '完成';
+  }
+  if (!ev.url && info.input && info.input.url) ev.url = info.input.url;
+  write(ev);
+}
+
+function handleDeepSeekServerEvent(ev, write, state) {
+  if (!ev || typeof ev !== 'object') return;
+  const call = ev.call;
+  if (!call || !call.id) return;
+  if (ev.type === 'call_started') emitDeepSeekServerToolStart(call, write, state);
+  else if (ev.type === 'call_completed') {
+    emitDeepSeekServerToolStart(call, write, state);
+    emitDeepSeekServerToolEnd(call, write, state);
+  }
+}
+
+function emitDeepSeekFinalServerTools(list, write, state) {
+  let count = 0;
+  for (const step of Array.isArray(list) ? list : []) {
+    if (!step || !Array.isArray(step.calls)) continue;
+    for (const call of step.calls) {
+      if (!call || !call.id) continue;
+      count++;
+      emitDeepSeekServerToolStart(call, write, state);
+      emitDeepSeekServerToolEnd(call, write, state);
+    }
+  }
+  return count > 0;
+}
+
+function emitDeepSeekAnnotations(anns, write) {
+  if (!Array.isArray(anns) || !anns.length) return;
+  const clean = anns.filter((a) => a && typeof a === 'object' && (a.url_citation || a.type === 'url_citation'));
+  if (clean.length) write({ type: 'annotations', annotations: clean });
+}
+
 export async function chatOpenAI(payload, write, signal, plan) {
   const { provider, model } = payload;
   const { chat } = openAiUrls(provider);
@@ -1347,14 +1493,16 @@ export async function chatOpenAI(payload, write, signal, plan) {
   if (toolPlan.tools.length && !Array.isArray(base.tools)) base.tools = toolPlan.tools;
 
   const post = (body) => fetch(chat, { method: 'POST', headers, body: JSON.stringify(body), signal });
-  const replayReasoning = /deepseek/i.test(`${provider.baseUrl || ''} ${provider.id || ''} ${provider.name || ''}`);
+  const replayReasoning = /deepseek/i.test(`${provider.baseUrl || ''} ${provider.id || ''} ${provider.name || ''} ${model || ''}`);
   const totals = {};
+  const deepSeekState = newDeepSeekServerState();
 
   for (let round = 1; round <= MAX_TOOL_ROUNDS; round++) {
     const roundUsage = {};
     const innerWrite = (ev) => { if (ev && ev.type === 'usage') usageAdd(roundUsage, ev); else write(ev); };
     let roundContent = '';
     let roundReasoning = '';
+    let roundUsedServerTool = false;
     const captureWrite = (ev) => {
       if (!ev) return;
       if (ev.type === 'delta') roundContent += ev.text || '';
@@ -1385,9 +1533,22 @@ export async function chatOpenAI(payload, write, signal, plan) {
         throw new Error(msg);
       }
       const choice = j && j.choices && j.choices[0];
+      if (choice && choice.server_tool_event) {
+        roundUsedServerTool = true;
+        handleDeepSeekServerEvent(choice.server_tool_event, write, deepSeekState);
+      }
       const delta = choice && (choice.delta || choice.message);
       emitOpenAiMessage(delta, captureWrite);
       if (delta && Array.isArray(delta.tool_calls)) mergeToolCalls(delta.tool_calls);
+      if (delta && Array.isArray(delta.annotations) && delta.annotations.length) {
+        roundUsedServerTool = true;
+        emitDeepSeekAnnotations(delta.annotations, write);
+      }
+      if (delta && Array.isArray(delta.server_tool_calls) && delta.server_tool_calls.length) {
+        roundUsedServerTool = true;
+        write({ type: 'server_tool_state', server_tool_calls: delta.server_tool_calls });
+        emitDeepSeekFinalServerTools(delta.server_tool_calls, write, deepSeekState);
+      }
       if (j && j.usage && typeof j.usage === 'object') emitOpenAiUsage(j.usage, innerWrite);
     };
     if (payload.stream === false) {
@@ -1417,7 +1578,7 @@ export async function chatOpenAI(payload, write, signal, plan) {
         }
       }
     }
-    if (!roundContent && !roundReasoning && tcMap.size === 0) throw emptyReplyError();
+    if (!roundContent && !roundReasoning && tcMap.size === 0 && !roundUsedServerTool) throw emptyReplyError();
     usageAdd(totals, roundUsage);
     emitUsageTotals(write, totals);
 
