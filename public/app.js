@@ -630,7 +630,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     sendingConvId: null,
     activeAssistantId: null,
     abort: null,
-    thinkOpen: new Set(),
+    thinkClosed: new Set(), // message ids whose reasoning the user collapsed (default: expanded)
     ui: {
       sidebarOpen: false,
       sidebarCollapsed: false,
@@ -3244,7 +3244,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       String(state.remoteLock.convId) === String(state.activeId) &&
       !!m._startedAt && !m.finishedAt;
     const streaming = m.id === state.activeAssistantId || remoteStreaming;
-    const open = state.thinkOpen.has(m.id);
+    const open = !state.thinkClosed.has(m.id);
 
     let think = '';
     if (m.reasoning) {
@@ -9057,8 +9057,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         break;
       case 'toggle-think': {
         const id = t.dataset.mid;
-        if (state.thinkOpen.has(id)) state.thinkOpen.delete(id);
-        else state.thinkOpen.add(id);
+        if (state.thinkClosed.has(id)) state.thinkClosed.delete(id);
+        else state.thinkClosed.add(id);
         const conv = activeConv();
         const m = conv && conv.messages.find((x) => x.id === id);
         if (m) replaceMessageDom(conv, m);
