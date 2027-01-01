@@ -596,6 +596,21 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   // State
   // -------------------------------------------------------------------------
 
+  // One id per browser tab / device, used to arbitrate the shared-store
+  // generation lock across devices (tab A, tablet, another browser...).
+  const deviceId = (() => {
+    try {
+      let id = sessionStorage.getItem('kelivo.deviceId');
+      if (!id) {
+        id = 'd-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
+        sessionStorage.setItem('kelivo.deviceId', id);
+      }
+      return id;
+    } catch {
+      return 'd-' + Math.random().toString(36).slice(2, 10);
+    }
+  })();
+
   const state = {
     settings: Object.assign({}, DEFAULT_SETTINGS),
     providers: [],
@@ -603,6 +618,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     assistants: [],
     memoryEntries: [],
     profileFields: [],
+    deviceId,
+    remoteLock: null, // active generation lock held by another device
     pendingImages: [], // composer attachments: { key, name, status, previewUrl, id, mime, width, height, size }
     cloud: false, // true when served from a cloud adapter (Workers / EdgeOne): data lives in remote storage
     storeRev: 0, // last server revision we synced with
@@ -1710,6 +1727,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         const seqAtSend = state.localChangeSeq;
         const payload = storeSnapshotOf(state);
         payload._rev = state.storeRev;
+        if (!state.cloud) payload.deviceId = state.deviceId;
         let res;
         try {
           res = await fetch('/api/store', {
@@ -1719,6 +1737,21 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
           });
         } catch (err) {
           noteSaveFailure();
+          return;
+        }
+        if (res.status === 423) {
+          // Another device owns the generation lock: adopt its lock + latest store.
+          let j = null;
+          try { j = await res.json(); } catch (err) { j = null; }
+          if (j && j.lock) state.remoteLock = j.lock;
+          if (j && j.store) {
+            const remote = storeSnapshotOf(j.store);
+            state.storeRev = Number(j._rev) || Number(j.store._rev) || state.storeRev;
+            state.syncedStore = remote;
+            applyMergedStore(remote);
+          }
+          state.storeDirty = false;
+          toast('另一台设备正在生成中，请稍候再发送');
           return;
         }
         if (res.status === 409) {
@@ -1800,6 +1833,32 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     } finally {
       storePolling = false;
     }
+  }
+
+  // Live push channel: the server broadcasts "lock" when a device starts/stops
+  // generating and "store" on every write, so other devices update instantly
+  // instead of waiting for the polling interval.
+  function connectLiveEvents() {
+    if (state.cloud || typeof EventSource === 'undefined') return;
+    let es;
+    try {
+      es = new EventSource('/api/events?deviceId=' + encodeURIComponent(state.deviceId));
+    } catch (err) {
+      return;
+    }
+    es.addEventListener('lock', (ev) => {
+      let data = null;
+      try { data = JSON.parse(ev.data); } catch (err) { data = null; }
+      const lock = data && data.lock ? data.lock : null;
+      const ours = !lock || String(lock.deviceId) === String(state.deviceId);
+      state.remoteLock = ours ? null : lock;
+      updateComposer();
+      if (state.activeId) renderChat();
+      pollStoreFromServer();
+    });
+    es.addEventListener('store', () => {
+      pollStoreFromServer();
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3103,7 +3162,14 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   }
 
   function assistantHtml(m) {
-    const streaming = m.id === state.activeAssistantId;
+    // While another device holds the generation lock, its in-flight placeholder
+    // message renders as "typing" on this device too, so the user immediately
+    // sees that a reply is being generated (and cannot send their own).
+    const remoteStreaming =
+      !state.sendingConvId && !!state.remoteLock && !state.cloud &&
+      String(state.remoteLock.convId) === String(state.activeId) &&
+      !!m._startedAt && !m.finishedAt;
+    const streaming = m.id === state.activeAssistantId || remoteStreaming;
     const open = state.thinkOpen.has(m.id);
 
     let think = '';
@@ -3311,7 +3377,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const uploadingImages = pending.some((p) => p.status === 'uploading');
     const hasContent = hasText || readyImages.length > 0;
     const sendingHere = !!conv && state.sendingConvId === conv.id;
-    const busyElsewhere = !!state.sendingConvId && !sendingHere;
+    const remoteBusy = !state.sendingConvId && !!state.remoteLock && !state.cloud;
+    const busyElsewhere = (!!state.sendingConvId && !sendingHere) || remoteBusy;
 
     if (sendingHere) {
       elSendBtn.innerHTML = icon('square', 16);
@@ -3323,7 +3390,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       elSendBtn.innerHTML = icon('arrow-up', 19);
       elSendBtn.className = 'send-btn';
       elSendBtn.disabled = true;
-      elSendBtn.title = '其他对话正在生成中，请稍候';
+      elSendBtn.title = remoteBusy ? '另一台设备正在生成中，请稍候' : '其他对话正在生成中，请稍候';
       elSendBtn.setAttribute('aria-label', '发送');
     } else {
       elSendBtn.innerHTML = icon('arrow-up', 19);
@@ -3655,10 +3722,51 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     document.body.appendChild(d);
   }
 
+  async function acquireGenerationLock(convId) {
+    try {
+      const res = await fetch('/api/lock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: state.deviceId, convId: convId || '' }),
+      });
+      if (res.status === 423) {
+        let j = null;
+        try { j = await res.json(); } catch (err) { j = null; }
+        if (j && j.lock) state.remoteLock = j.lock;
+        toast('另一台设备正在生成中，请稍候再发送');
+        updateComposer();
+        pollStoreFromServer();
+        return false;
+      }
+      if (!res.ok) return true; // older server without lock support
+      state.remoteLock = null;
+      return true;
+    } catch {
+      return true; // offline / older server: fall back to revision merge
+    }
+  }
+
+  async function releaseGenerationLock() {
+    if (state.cloud) return;
+    try {
+      await fetch('/api/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: state.deviceId }),
+      });
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
   async function doSend() {
     if (state.sendingConvId) {
       const current = activeConv();
       if (current && state.sendingConvId === current.id) stopGenerating();
+      return;
+    }
+    if (!state.cloud && state.remoteLock) {
+      toast('另一台设备正在生成中，请稍候再发送');
       return;
     }
     const pending = state.pendingImages || [];
@@ -3697,6 +3805,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     if (pinnedNow.length) icNow.pinned = Array.from(new Set([...icNow.pinned, ...pinnedNow]));
     if (convCompression(conv).mode === 'auto') await maybeAutoCompress(conv);
 
+    // Claim the shared generation lock before writing anything. Other devices
+    // immediately receive the lock over SSE and are locked out of sending.
+    if (!state.cloud && !(await acquireGenerationLock(conv.id))) return;
+
     const now = Date.now();
     const userMsg = { id: uid('m'), role: 'user', content: text, createdAt: now };
     if (readyImages.length) {
@@ -3733,6 +3845,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     if (state.sendingConvId) return;
     const info = resolveModel(conv);
     if (!info) {
+      await releaseGenerationLock();
       toast('尚未选择模型');
       return;
     }
@@ -3763,10 +3876,11 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     renderTopbar();
     scrollToBottom();
 
+    // Push the user message + in-flight placeholder right away so other devices
+    // see the message and "generating" state over SSE before the model streams.
+    await saveNow();
+
     const asst = assistantOfConv(conv);
-    // Flush local edits before a tool-capable request so server-side memory
-    // mutations always start from the latest conversations/settings snapshot.
-    if (asst && asst.memoryEnabled) await saveNow();
     const builtOutgoing = buildOutgoingForConv(conv, asst, { excludeId: am.id });
     const outgoing = builtOutgoing.outgoing;
     const systemText = buildSystemForConv(conv, asst, { model, provider });
@@ -4044,7 +4158,10 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       updateComposer();
       renderTopbar();
       renderConvList();
-      saveSoon(150);
+      // Flush the final reply before releasing the lock so other devices fetch
+      // the completed message the moment they become unlocked.
+      await saveNow();
+      await releaseGenerationLock();
     }
   }
 
@@ -4052,6 +4169,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     if (state.sendingConvId) return;
     const conv = activeConv();
     if (!conv) return;
+    if (!state.cloud && !(await acquireGenerationLock(conv.id))) return;
     const idx = conv.messages.findIndex((m) => m.id === mid);
     if (idx < 0) return;
     const target = conv.messages[idx];
@@ -4066,6 +4184,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     const rolledBack = rollbackContextOps(conv, cutIndex);
     if (rolledBack > 0) toast('已回退到该消息，压缩状态已同步回退');
     if (!conv.messages.some((m) => m.role === 'user')) {
+      await releaseGenerationLock();
       renderChat();
       return;
     }
@@ -4087,12 +4206,16 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       hint: '保存后会删除这条消息之后的回复，并重新生成回答。',
       value: m.content,
       confirmText: '保存并发送',
-      onConfirm: (v) => {
+      onConfirm: async (v) => {
         const text = v.trim();
         const hasImages = Array.isArray(m.images) && m.images.length > 0;
         if (!text && !hasImages) return;
+        if (!state.cloud && !(await acquireGenerationLock(conv.id))) return;
         const idx = conv.messages.indexOf(m);
-        if (idx < 0) return;
+        if (idx < 0) {
+          await releaseGenerationLock();
+          return;
+        }
         m.content = text;
         m.createdAt = Date.now();
         const cutIndex = idx + 1;
@@ -9790,7 +9913,8 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     state.ui.stickBottom = true;
     applyTheme();
     renderAll();
-    // Pick up edits made on other devices (tablet / another browser tab).
+    connectLiveEvents();
+    // Fallback polling in case SSE drops; instant updates come from /api/events.
     setInterval(() => {
       if (!document.hidden) pollStoreFromServer();
     }, state.cloud ? 15000 : 4000);

@@ -346,6 +346,7 @@ function saveStore(data) {
   return enqueueStoreWrite(async () => {
     data._rev = bumpStoreRev(data && data._rev);
     await writeStoreFile(data);
+    broadcastEvent('store', { _rev: data._rev });
     return data._rev;
   });
 }
@@ -353,16 +354,106 @@ function saveStore(data) {
 // Optimistic concurrency: only overwrite when the caller's base revision still
 // matches the file on disk. Concurrent edits get a conflict response instead of
 // silently replacing the other device's messages; the client then 3-way merges.
-function saveStoreIfRev(data, baseRev) {
+function saveStoreIfRev(data, baseRev, deviceId) {
   return enqueueStoreWrite(async () => {
     const current = await loadStore();
+    const lock = activeLockInfo();
+    // While another device owns the generation lock, refuse its store writes so
+    // a stale/second device can never clobber an in-flight conversation.
+    if (lock && deviceId && String(deviceId) !== String(lock.deviceId)) {
+      return { locked: true, lock };
+    }
     if (Number(baseRev) !== Number(current._rev)) {
       return { conflict: true, current };
     }
     data._rev = bumpStoreRev(current._rev);
     await writeStoreFile(data);
+    broadcastEvent('store', { _rev: data._rev });
     return { ok: true, _rev: data._rev };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Live multi-device sync: generation lock + SSE push
+// ---------------------------------------------------------------------------
+// One device owns a generation lock at a time. The owner sends + streams; every
+// other device receives the new messages immediately over SSE, shows the
+// "generating" state, and cannot send until the lock is released. This prevents
+// two devices from racing on the same shared store instead of merging after.
+const LOCK_TTL = 10 * 60 * 1000; // safety net if a browser crashes mid-generation
+let activeLock = null;
+const sseClients = new Set();
+
+function activeLockInfo() {
+  if (activeLock && Number(activeLock.expiresAt) > Date.now()) return activeLock;
+  if (activeLock) {
+    activeLock = null;
+    broadcastEvent('lock', { lock: null });
+  }
+  return null;
+}
+
+function broadcastEvent(event, data) {
+  if (!sseClients.size) return;
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of [...sseClients]) {
+    try { client.res.write(payload); }
+    catch { sseClients.delete(client); }
+  }
+}
+
+function handleEvents(req, res, url) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(': connected\n\n');
+  const deviceId = url.searchParams.get('deviceId') || '';
+  const client = { res, deviceId };
+  sseClients.add(client);
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); }
+    catch { clearInterval(heartbeat); sseClients.delete(client); }
+  }, 15000);
+  // Send the current lock state on connect so a newly opened device is in sync.
+  try { res.write(`event: lock\ndata: ${JSON.stringify({ lock: activeLockInfo() })}\n\n`); }
+  catch {}
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    sseClients.delete(client);
+  });
+}
+
+async function handleLock(req, res) {
+  const body = await readJsonBody(req);
+  const deviceId = body && body.deviceId ? String(body.deviceId) : '';
+  const convId = body && body.convId != null ? String(body.convId) : '';
+  if (!deviceId) return sendJson(res, 400, { error: 'deviceId required' });
+  const existing = activeLockInfo();
+  if (existing && String(existing.deviceId) !== deviceId) {
+    return sendJson(res, 423, { ok: false, error: 'locked', lock: existing });
+  }
+  activeLock = {
+    deviceId,
+    convId,
+    startedAt: existing ? existing.startedAt : Date.now(),
+    expiresAt: Date.now() + LOCK_TTL,
+  };
+  broadcastEvent('lock', { lock: activeLock });
+  return sendJson(res, 200, { ok: true, lock: activeLock });
+}
+
+async function handleUnlock(req, res) {
+  const body = await readJsonBody(req);
+  const deviceId = body && body.deviceId ? String(body.deviceId) : '';
+  const current = activeLockInfo();
+  if (current && (!deviceId || String(current.deviceId) === deviceId)) {
+    activeLock = null;
+    broadcastEvent('lock', { lock: null });
+  }
+  return sendJson(res, 200, { ok: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -2976,6 +3067,12 @@ function startServer() {
       if (url.pathname === '/api/health') {
         return sendJson(res, 200, { ok: true, name: 'kelivo-web', version: '1.0.0' });
       }
+      if (url.pathname === '/api/events' && req.method === 'GET') return handleEvents(req, res, url);
+      if (url.pathname === '/api/lock' && req.method === 'POST') return await handleLock(req, res);
+      if (url.pathname === '/api/unlock' && req.method === 'POST') return await handleUnlock(req, res);
+      if (url.pathname === '/api/locks' && req.method === 'GET') {
+        return sendJson(res, 200, { lock: activeLockInfo() });
+      }
       if (url.pathname === '/api/store') {
         if (req.method === 'GET') {
           const store = await loadStore();
@@ -3007,13 +3104,21 @@ function startServer() {
             memoryEntries: Array.isArray(next.memoryEntries) ? next.memoryEntries : [],
             profileFields: Array.isArray(next.profileFields) ? next.profileFields : [],
           };
+          const deviceId = next.deviceId ? String(next.deviceId) : '';
           const hasBaseRev = next._rev !== undefined && next._rev !== null && next._rev !== '';
           if (hasBaseRev) {
-            const result = await saveStoreIfRev(data, next._rev);
+            const result = await saveStoreIfRev(data, next._rev, deviceId);
+            if (result.locked) {
+              return sendJson(res, 423, { ok: false, error: 'locked', lock: result.lock, store: await loadStore() });
+            }
             if (result.conflict) {
               return sendJson(res, 409, { ok: false, error: 'conflict', _rev: result.current._rev, store: result.current });
             }
             return sendJson(res, 200, { ok: true, _rev: result._rev });
+          }
+          const lock = activeLockInfo();
+          if (lock && deviceId && String(lock.deviceId) !== deviceId) {
+            return sendJson(res, 423, { ok: false, error: 'locked', lock, store: await loadStore() });
           }
           await saveStore(data);
           return sendJson(res, 200, { ok: true, _rev: data._rev });
