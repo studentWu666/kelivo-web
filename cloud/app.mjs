@@ -213,6 +213,69 @@ async function handleChat(request, storage) {
  * @param {Record<string, unknown>} [env]
  * @returns {Promise<Response>}
  */
+// Optional single-user password gate for cloud deployments: set the
+// KELIVO_PASSWORD environment variable to require a password. A correct login
+// issues a 10-year HttpOnly cookie signed with HMAC-SHA256(password).
+const CLOUD_AUTH_COOKIE = 'kelivo_auth';
+const CLOUD_AUTH_MAX_AGE = 315360000;
+
+async function cloudAuthToken(password) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(String(password)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode('kelivo-auth-v1')));
+  let out = '';
+  for (const b of sig) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+function cloudCookieValue(request, name) {
+  const raw = String((request.headers && request.headers.get && request.headers.get('cookie')) || '');
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) {
+      const v = part.slice(i + 1).trim();
+      try {
+        return decodeURIComponent(v);
+      } catch {
+        return v;
+      }
+    }
+  }
+  return '';
+}
+
+function safeEqualString(a, b) {
+  const x = String(a || '');
+  const y = String(b || '');
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+
+function cloudAuthCookie(request, token, clear) {
+  const parts = [
+    `${CLOUD_AUTH_COOKIE}=${clear ? '' : encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${clear ? 0 : CLOUD_AUTH_MAX_AGE}`,
+  ];
+  try {
+    if (new URL(request.url).protocol === 'https:') parts.push('Secure');
+  } catch {
+    /* ignore */
+  }
+  return parts.join('; ');
+}
+
+function jsonWithCookie(data, status, cookie) {
+  const res = json(data, status);
+  if (cookie) res.headers.set('Set-Cookie', cookie);
+  return res;
+}
+
 export async function handleCloudRequest(request, storage, env) {
   let url;
   try {
@@ -223,6 +286,11 @@ export async function handleCloudRequest(request, storage, env) {
   const method = String(request.method || 'GET').toUpperCase();
   const pathname = url.pathname;
 
+  const envPassword = env && env.KELIVO_PASSWORD ? String(env.KELIVO_PASSWORD) : '';
+  const expectedAuth = envPassword ? await cloudAuthToken(envPassword) : '';
+  const cloudAuthed =
+    !envPassword || safeEqualString(cloudCookieValue(request, CLOUD_AUTH_COOKIE), expectedAuth);
+
   try {
     if (pathname === '/api/health') {
       return json({
@@ -232,6 +300,37 @@ export async function handleCloudRequest(request, storage, env) {
         cloud: true,
         capabilities: { backup: false, webdav: false, store: 'remote', uploads: true },
       });
+    }
+
+    if (pathname === '/api/auth/status' && method === 'GET') {
+      return json({ enabled: !!envPassword, authenticated: cloudAuthed, source: envPassword ? 'env' : 'none' });
+    }
+    if (pathname === '/api/auth/login' && method === 'POST') {
+      if (!envPassword) return json({ ok: true, enabled: false });
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        body = {};
+      }
+      const pw = body && typeof body.password === 'string' ? body.password : '';
+      if (!pw) return json({ ok: false, error: '请输入密码' }, 400);
+      const given = await cloudAuthToken(pw);
+      if (!safeEqualString(given, expectedAuth)) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return json({ ok: false, error: '密码不正确' }, 401);
+      }
+      return jsonWithCookie({ ok: true }, 200, cloudAuthCookie(request, expectedAuth, false));
+    }
+    if (pathname === '/api/auth/logout' && method === 'POST') {
+      return jsonWithCookie({ ok: true }, 200, cloudAuthCookie(request, '', true));
+    }
+    if (pathname === '/api/auth/set-password' && method === 'POST') {
+      return json({ ok: false, error: '云端版请通过环境变量 KELIVO_PASSWORD 配置访问密码' }, 403);
+    }
+    // Require the auth cookie for all other API routes when a password is set.
+    if (pathname.startsWith('/api/') && envPassword && !cloudAuthed) {
+      return json({ error: 'unauthorized', authRequired: true }, 401);
     }
 
     if (pathname === '/api/store') {

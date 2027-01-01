@@ -22,7 +22,7 @@
 - **EdgeOne Makers 的函数超时（SSE 长连接）**：Cloud Functions 默认单次请求最长只能跑 **30 秒**，超时会被平台直接掐断 SSE 连接（表现为回复到一半停住或空回复）。`edgeone.json` 里已设置 `cloudFunctions.nodejs.maxDuration: 120`（免费版上限 120 秒，专业版可到 900 秒），单次回复 / 多轮工具循环最长约 2 分钟；超过仍会被平台中断，此时前端会提示「连接提前中断」而不再静默空白。需要更长回复时请用本地版、Cloudflare，或升级后调高 `maxDuration`
 - SSE 流式本身在 EdgeOne Makers 上可用（实测逐块到达、40 秒静默不断线）；服务端每 10 秒发一条 `: keep-alive` SSE 注释心跳，避免模型长时间思考或抓取网页时被中间代理误判为空闲连接
 - EdgeOne Makers 的云函数请求体上限 6 MB：对话历史特别大时可能触到限制
-- ⚠️ 云端版是给个人自用的：没有登录与多用户隔离，**所有能打开这个地址的人都共用同一份数据**（包括你填的 API 密钥，平台存储里是明文）。请勿把公开地址发给不信任的人，或在里面保存敏感信息
+- ⚠️ 云端版是给个人自用的：没有多用户隔离，**所有能打开这个地址的人都共用同一份数据**（包括你填的 API 密钥，平台存储里是明文）。可以在部署平台设置环境变量 `KELIVO_PASSWORD` 开启访问密码（输入一次后每台设备长期有效）；请勿把公开地址发给不信任的人，或在里面保存敏感信息
 
 也可以在本地验证云端适配：
 
@@ -78,7 +78,7 @@ server {
 }
 ```
 
-> ⚠️ **暴露到局域网 / 公网前必须加访问控制**：本项目没有登录，`GET /api/store` 会返回全部对话、提供商与 API 密钥、WebDAV 凭据；`/api/chat` 与 `/api/webdav/*` 还会让服务端访问你传入的任意 URL（可被当作 SSRF / 代理跳板）。放在反向代理后时请至少加上认证（如 Nginx Basic Auth / IP 白名单）或只通过 VPN / 内网访问，公网访问请再套 HTTPS，不要把明文端口直接映射到公网。
+> ⚠️ **暴露到局域网 / 公网前必须加访问控制**：默认没有任何登录，`GET /api/store` 会返回全部对话、提供商与 API 密钥、WebDAV 凭据；`/api/chat` 与 `/api/webdav/*` 还会让服务端访问你传入的任意 URL（可被当作 SSRF / 代理跳板）。打开 WebUI 后可在「设置 → 访问密码」中设置一个访问密码（单用户共享密码；输入一次后每台设备长期有效），或设置环境变量 `KELIVO_PASSWORD`；部署在反向代理后仍建议再加一层 Nginx Basic Auth / IP 白名单或只通过 VPN / 内网访问，公网访问请务必套 HTTPS，不要把明文端口直接映射到公网。
 >
 > 简易 Basic Auth：`htpasswd -c /www/server/panel/vhost/nginx/kelivo_web.htpasswd 用户名`，再在 `location /` 里加 `auth_basic "Kelivo WebUI"; auth_basic_user_file .../kelivo_web.htpasswd;`（`/.well-known/` 留给证书验证，不要继承认证）。
 >
@@ -108,6 +108,14 @@ server {
 - 解析顺序与 `@lobehub/icons` 的 `ModelIcon` / `ProviderIcon` 关键字表对齐（模型名优先、提供商兜底，匹配 Base URL、名称与模型 ID）：输入栏模型胶囊、模型选择浮层（提供商分组与每个模型）、设置里的提供商卡片、助手详情的聊天模型、助手消息头、上下文浮层、Token 用量弹层、压缩对话框的压缩模型行都会显示对应品牌标识；识别不到的品牌保留原来的首字母圆形徽标
 - 彩色品牌标（DeepSeek、Claude、Gemini、Qwen、Kimi、豆包、智谱、百炼、SiliconFlow 等）直接显示原色 SVG；只有单色标的品牌（OpenAI、Anthropic、Grok、Ollama、LM Studio 等）用 CSS `mask` 跟随 `currentColor`，浅色 / 深色主题都清晰
 - 新增品牌：在 `tools/sync-lobe-icons.mjs` 的 `SLUGS` 列表里加上对应 slug，本地 `npm install` 后运行 `npm run icons:sync` 即可（`public/lobe-icons-manifest.js` 会同步更新）
+
+**访问密码（登录保护）**
+- 打开 WebUI 后进入「设置 → 访问密码」，设置一个密码并「开启登录保护」后，任何设备打开本 WebUI 都会先看到密码输入页，输入正确密码后才加载对话数据
+- **输一次密码永久可用**：登录成功后服务端下发 `HttpOnly`、`SameSite=Lax` 的 Cookie（10 年有效期），同一台设备以后打开无需再次输入，服务重启后也继续有效；换设备 / 换浏览器（例如电脑和平板）各自需要输入一次密码
+- 密码在服务端用 `scrypt` 加盐哈希保存在 `data/auth.json`，不保存明文；登录 Cookie 是用随机密钥签名的 HMAC 令牌，修改密码会轮换密钥，因此其它设备的旧 Cookie 自动失效、需要重新输入新密码（当前设备会同步拿到新 Cookie，无需重新登录）
+- 支持修改密码、「关闭登录保护」、「退出当前设备」；忘记密码时可在服务器删除 `data/auth.json` 后重启即可恢复无密码状态
+- 也可用环境变量 `KELIVO_PASSWORD=你的密码` 指定访问密码（优先级高于网页内设置，设置后网页中不可修改）；云端版（Workers / EdgeOne）仅支持通过该环境变量开启
+- 开启后除登录接口外的所有 `/api/*` 都会校验 Cookie（未登录返回 `401`），`/api/health` 与静态页面仍放行以便健康检查和加载登录页；这是**单用户共享密码**，不是多用户账号系统
 
 **网页搜索（Web Search / Web Fetch）**
 - 这两个工具统一列在「设置 → 网页搜索」里管理，不放入助手的「本地工具」列表；每个工具（Web Search、Web Fetch）各有一个总开关，并可分别选择执行方式：**本地**或**云端处理**
@@ -211,9 +219,9 @@ server {
   7. **图片上下文**：自动管理阈值（6 张 / 8 MiB）是 WebUI 设定的默认值（原版阈值未公开）；`view_image` 参数为 `image_id`（WebUI 上传 id，兼容包含 id 的 `path` 字符串，例如 `kelivo-file:///upload/kw-img_xxx.png`），只能访问当前对话中的图片，而不是原版工作区的任意文件路径；压缩与图片上下文状态不会写进原版 Kelivo ZIP 备份（导出时被压缩消息仍按原文保留）
 
 **数据**
-- 全部保存在本机 `data/store.json`（设置、供应商、助手、话题、记忆、用户画像）
+- 全部保存在本机 `data/store.json`（设置、供应商、助手、话题、记忆、用户画像）；启用访问密码后另有 `data/auth.json` 保存密码哈希与签名密钥（不含明文密码）
 - **多设备 / 多标签页同步（本地版：生成占用锁 + 实时推送）**：每个标签页 / 设备有独立 `deviceId`。一方点击发送时先向 `POST /api/lock` 申请生成锁，成功后立即把用户消息与「生成中」占位消息写入 store 并流式生成；服务端通过 `GET /api/events`（SSE）把锁状态与 store 变更实时推给其它设备，所以另一方会**立刻看到消息与生成中的打字动画，同时发送按钮被锁住、无法抢发**，从源头避免同一条消息被顶掉。生成结束（或停止生成）后先保存最终回复，再调用 `POST /api/unlock` 释放锁，另一方随即解锁并可继续发送。锁带 10 分钟过期兜底，防止浏览器崩溃导致死锁；非持锁设备的 `/api/store` 写入会被拒绝（`423`）。`/api/store` 同时保留 `_rev` 乐观锁与前端三方合并作为兜底（以及云端 KV 部署的同步方式）。页面另有 4 秒（云端 15 秒）轮询与切回前台检查作为 SSE 断开时的补偿
-- 无账号、无遥测；除了你配置的模型提供商，不会访问任何外部服务
+- 无多用户账号、无遥测；可选的单用户访问密码（设置 → 访问密码，或环境变量 `KELIVO_PASSWORD`）用于防止他人直接打开 WebUI；除了你配置的模型提供商，不会访问任何外部服务
 - 设置 → 数据备份：可导出与原版 Kelivo 相同格式的备份（ZIP：`manifest.json` + `settings.json` + `database/kelivo.db` + 聊天图片 `upload/`，记忆与用户画像也在其中），原版 Kelivo 可直接恢复；也可从本机文件恢复（支持原版 Kelivo `.zip` 与旧 JSON 备份，ZIP 中的聊天图片会还原到 `data/uploads/` 并重新挂回消息）
 - **WebDAV 备份恢复**：在同一个页面填写服务器地址、用户名与密码后，可以「测试连接」「立即备份」（上传 `kelivo_backup_<时间>.zip`，原版 Kelivo 可直接恢复）、查看云端备份列表并一键恢复。备份通过服务端转发，不受浏览器 CORS 限制
   - 云端列表会同时识别本 WebUI 的 `.json` 旧备份和原版 Kelivo 客户端的 `.zip` 备份（文件名形如 `kelivo_backup_<时间>.zip`）
@@ -278,6 +286,10 @@ kelivo-web/
 
 | 接口 | 方法 | 用途 |
 | --- | --- | --- |
+| `/api/auth/status` | GET | 查询是否启用访问密码以及当前设备是否已登录：`{ enabled, authenticated, source }`（`source`: `none` / `settings` / `env`） |
+| `/api/auth/login` | POST | 校验访问密码（`{ password }`），成功后下发 10 年有效的 `HttpOnly` Cookie `kelivo_auth` |
+| `/api/auth/set-password` | POST | 设置 / 修改 / 关闭访问密码（`{ newPassword }`，空字符串表示关闭；本地版需已登录，首次未设密码时可直接设置；修改会轮换签名密钥并重新下发当前设备 Cookie）；环境变量模式下返回 403 |
+| `/api/auth/logout` | POST | 清除当前设备的登录 Cookie |
 | `/api/store` | GET / PUT | 读取 / 保存本地数据（设置、提供商、助手、话题、记忆、用户画像）；PUT 可带 `_rev` 做乐观锁，版本过期返回 `409` + 最新 `store` / `_rev`；本地版有设备持有生成锁时，非持锁设备写入返回 `423` |
 | `/api/events` | GET | SSE 实时推送通道（`lock` 锁状态变更、`store` 数据变更、`ping` 心跳），供多设备即时同步 |
 | `/api/lock` | POST | 申请生成占用锁（传 `deviceId`、`convId`）；已被其它设备占用返回 `423` + 当前 `lock` |

@@ -457,6 +457,188 @@ async function handleUnlock(req, res) {
 }
 
 // ---------------------------------------------------------------------------
+// Simple single-user password gate
+// ---------------------------------------------------------------------------
+// Optional access password. When set (UI: settings.auth.json, or the
+// KELIVO_PASSWORD environment variable) every /api call except the auth
+// endpoints requires a valid `kelivo_auth` cookie. A successful login issues a
+// 10-year HttpOnly cookie, so a device only asks for the password once.
+
+const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
+const AUTH_COOKIE = 'kelivo_auth';
+const AUTH_COOKIE_MAX_AGE = 315360000; // 10 years
+const ENV_PASSWORD = String(process.env.KELIVO_PASSWORD || '');
+
+let authCache = null;
+
+async function loadAuth() {
+  if (authCache) return authCache;
+  try {
+    const raw = await fsp.readFile(AUTH_FILE, 'utf8');
+    const j = JSON.parse(raw);
+    authCache = {
+      salt: j && typeof j.salt === 'string' ? j.salt : '',
+      hash: j && typeof j.hash === 'string' ? j.hash : '',
+      secret: j && typeof j.secret === 'string' ? j.secret : '',
+    };
+  } catch {
+    authCache = { salt: '', hash: '', secret: '' };
+  }
+  return authCache;
+}
+
+async function saveAuth(a) {
+  authCache = a;
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  const tmp = `${AUTH_FILE}.${process.pid}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify(a, null, 2), 'utf8');
+  await fsp.rename(tmp, AUTH_FILE);
+}
+
+function scryptPassword(password, saltHex) {
+  return crypto.scryptSync(String(password), Buffer.from(String(saltHex), 'hex'), 32).toString('hex');
+}
+
+function timingSafeHexEqual(a, b) {
+  const ba = Buffer.from(String(a), 'hex');
+  const bb = Buffer.from(String(b), 'hex');
+  if (!ba.length || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function authEnabled(a) {
+  return !!ENV_PASSWORD || !!(a && a.hash);
+}
+
+// In env-password mode the signing secret is derived from the env value, so no
+// secret file is needed and changing KELIVO_PASSWORD invalidates old cookies.
+function authSecret(a) {
+  if (ENV_PASSWORD) {
+    return crypto.createHash('sha256').update('kelivo-auth-env-v1:' + ENV_PASSWORD).digest('hex');
+  }
+  return (a && a.secret) || '';
+}
+
+function authToken(secret) {
+  return crypto.createHmac('sha256', String(secret)).update('kelivo-auth-v1').digest('hex');
+}
+
+function authCheckPassword(a, password) {
+  const pw = String(password || '');
+  if (!pw) return false;
+  if (ENV_PASSWORD) {
+    const x = crypto.createHash('sha256').update(pw).digest();
+    const y = crypto.createHash('sha256').update(ENV_PASSWORD).digest();
+    if (crypto.timingSafeEqual(x, y)) return true;
+  }
+  if (a && a.hash && a.salt) {
+    return timingSafeHexEqual(scryptPassword(pw, a.salt), a.hash);
+  }
+  return false;
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = String((req && req.headers && req.headers.cookie) || '');
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    if (!k) continue;
+    const v = part.slice(i + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function authCookieHeader(req, token, clear) {
+  const parts = [
+    `${AUTH_COOKIE}=${clear ? '' : encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${clear ? 0 : AUTH_COOKIE_MAX_AGE}`,
+  ];
+  // Only mark Secure when the request came through HTTPS (reverse proxy);
+  // plain LAN HTTP would otherwise drop the cookie.
+  const proto = String((req && req.headers && req.headers['x-forwarded-proto']) || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') parts.push('Secure');
+  return parts.join('; ');
+}
+
+function isAuthenticated(req, a) {
+  if (!authEnabled(a)) return true;
+  const secret = authSecret(a);
+  if (!secret) return false;
+  const token = parseCookies(req)[AUTH_COOKIE] || '';
+  if (!token) return false;
+  return timingSafeHexEqual(token, authToken(secret));
+}
+
+async function handleAuthStatus(req, res) {
+  const a = await loadAuth();
+  return sendJson(res, 200, {
+    enabled: authEnabled(a),
+    authenticated: isAuthenticated(req, a),
+    source: ENV_PASSWORD ? 'env' : a.hash ? 'settings' : 'none',
+  });
+}
+
+async function handleAuthLogin(req, res) {
+  const a = await loadAuth();
+  if (!authEnabled(a)) return sendJson(res, 200, { ok: true, enabled: false });
+  const body = await readJsonBody(req);
+  const password = body && typeof body.password === 'string' ? body.password : '';
+  if (!password) return sendJson(res, 400, { ok: false, error: '请输入密码' });
+  if (!authCheckPassword(a, password)) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    return sendJson(res, 401, { ok: false, error: '密码不正确' });
+  }
+  if (!ENV_PASSWORD && !a.secret) {
+    a.secret = crypto.randomBytes(32).toString('hex');
+    await saveAuth(a);
+  }
+  res.setHeader('Set-Cookie', authCookieHeader(req, authToken(authSecret(a)), false));
+  return sendJson(res, 200, { ok: true });
+}
+
+async function handleAuthSetPassword(req, res) {
+  if (ENV_PASSWORD) {
+    return sendJson(res, 403, { ok: false, error: '访问密码由服务器环境变量 KELIVO_PASSWORD 管理，无法在网页中修改' });
+  }
+  const a = await loadAuth();
+  if (a.hash && !isAuthenticated(req, a)) {
+    return sendJson(res, 401, { ok: false, error: '请先登录' });
+  }
+  const body = await readJsonBody(req);
+  const newPassword = body && typeof body.newPassword === 'string' ? body.newPassword : '';
+  if (!newPassword) {
+    // Turn protection off.
+    await saveAuth({ salt: '', hash: '', secret: '' });
+    res.setHeader('Set-Cookie', authCookieHeader(req, '', true));
+    return sendJson(res, 200, { ok: true, enabled: false });
+  }
+  if (newPassword.length < 4) return sendJson(res, 400, { ok: false, error: '密码至少需要 4 个字符' });
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = scryptPassword(newPassword, salt);
+  const secret = crypto.randomBytes(32).toString('hex');
+  await saveAuth({ salt, hash, secret });
+  // Rotate the signing secret and re-issue this device's cookie: other devices
+  // must log in again with the new password, this one stays signed in.
+  res.setHeader('Set-Cookie', authCookieHeader(req, authToken(authSecret({ secret })), false));
+  return sendJson(res, 200, { ok: true, enabled: true });
+}
+
+async function handleAuthLogout(req, res) {
+  res.setHeader('Set-Cookie', authCookieHeader(req, '', true));
+  return sendJson(res, 200, { ok: true });
+}
+
+// ---------------------------------------------------------------------------
 // /api/models
 // ---------------------------------------------------------------------------
 
@@ -3066,6 +3248,19 @@ function startServer() {
     try {
       if (url.pathname === '/api/health') {
         return sendJson(res, 200, { ok: true, name: 'kelivo-web', version: '1.0.0' });
+      }
+      if (url.pathname === '/api/auth/status' && req.method === 'GET') return await handleAuthStatus(req, res);
+      if (url.pathname === '/api/auth/login' && req.method === 'POST') return await handleAuthLogin(req, res);
+      if (url.pathname === '/api/auth/set-password' && req.method === 'POST') return await handleAuthSetPassword(req, res);
+      if (url.pathname === '/api/auth/logout' && req.method === 'POST') return await handleAuthLogout(req, res);
+      // When an access password is configured, all other /api routes need the
+      // long-lived auth cookie. /api/health stays open for deploy health checks
+      // and static files stay open so the login screen can load.
+      if (url.pathname.startsWith('/api/')) {
+        const auth = await loadAuth();
+        if (!isAuthenticated(req, auth)) {
+          return sendJson(res, 401, { error: 'unauthorized', authRequired: true });
+        }
       }
       if (url.pathname === '/api/events' && req.method === 'GET') return handleEvents(req, res, url);
       if (url.pathname === '/api/lock' && req.method === 'POST') return await handleLock(req, res);

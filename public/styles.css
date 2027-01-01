@@ -5868,3 +5868,163 @@ img.brand-ic-color { object-fit: contain; }
 }
 /* Compression dialog: model row */
 .cmp-row-val .brand-ic { margin-right: 4px; }
+
+/* ==========================================================================
+   Access password — login gate + settings panel
+   ========================================================================== */
+body.auth-locked { overflow: hidden; }
+body.auth-locked #app { display: none; }
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(1100px 480px at 50% -12%, color-mix(in srgb, var(--primary) 15%, transparent), transparent 70%),
+    var(--bg);
+}
+.auth-gate[hidden] { display: none; }
+.auth-card {
+  width: min(384px, 100%);
+  padding: 34px 30px 28px;
+  border-radius: 24px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+.auth-logo {
+  width: 64px;
+  height: 64px;
+  border-radius: 20px;
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+  margin-bottom: 14px;
+}
+.auth-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+.auth-sub {
+  margin: 6px 0 20px;
+  font-size: 13.5px;
+  color: var(--text-2);
+}
+.auth-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: 13px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 15px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.auth-input:focus {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--primary) 60%, var(--line-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+.auth-error {
+  width: 100%;
+  min-height: 20px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--danger);
+  text-align: left;
+}
+.auth-submit {
+  width: 100%;
+  height: 44px;
+  margin-top: 4px;
+  border-radius: 13px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 14.5px;
+  font-weight: 650;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+.auth-submit:hover { background: var(--primary-hover); }
+.auth-submit:disabled { opacity: 0.6; }
+/* Settings → 访问密码 */
+.auth-status-card {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  margin-bottom: 16px;
+}
+.auth-status-card.is-on {
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--primary) 22%, var(--line));
+}
+.auth-status-ico {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--surface);
+  color: var(--text-2);
+  border: 1px solid var(--line);
+}
+.auth-status-card.is-on .auth-status-ico {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 25%, var(--line));
+}
+.auth-status-title { font-size: 14px; font-weight: 650; color: var(--text); }
+.auth-status-desc {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.auth-status-desc code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: var(--inline-code-bg);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.auth-form { display: flex; flex-direction: column; gap: 2px; max-width: 420px; }
+.auth-form .form-field { margin-bottom: 12px; }
+.auth-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.auth-actions .btn-primary,
+.auth-actions .btn-ghost {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+.auth-notice {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--primary) 20%, var(--line));
+}
+.auth-notice.error {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 25%, transparent);
+}

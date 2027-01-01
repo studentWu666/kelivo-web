@@ -765,6 +765,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     { id: 'memory', label: '记忆', ic: 'brain' },
     { id: 'voice', label: '语音服务', ic: 'volume-2' },
     { id: 'proxy', label: '网络代理', ic: 'globe' },
+    { id: 'auth', label: '访问密码', ic: 'lock' },
     { id: 'backup', label: '数据备份', ic: 'database' },
     { id: 'about', label: '关于', ic: 'info' },
   ];
@@ -816,6 +817,7 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
     {
       title: '数据设置',
       items: [
+        { id: 'auth', label: '访问密码', ic: 'lock' },
         { id: 'backup', label: '数据备份', ic: 'database' },
         { id: 'archive', label: '聊天归档', ic: 'archive' },
         { id: 'storage', label: '聊天存储', ic: 'hard-drive' },
@@ -6521,6 +6523,9 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
         return webSearchHtml();
       case 'memory':
         return memoryHtml();
+      case 'auth':
+        ensureAuthPanelLoaded();
+        return authSettingsHtml();
       case 'backup':
         return backupHtml();
       case 'about':
@@ -8760,6 +8765,15 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       case 'open-settings':
         openSettings();
         break;
+      case 'auth-save-pw':
+        authSavePassword();
+        break;
+      case 'auth-disable-pw':
+        authDisablePassword();
+        break;
+      case 'auth-logout':
+        authLogout();
+        break;
       case 'open-system-prompt': {
         const conv = activeConv();
         const asst = assistantOfConv(conv);
@@ -9868,6 +9882,255 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
   });
 
   // -------------------------------------------------------------------------
+  // Access password (login gate + settings panel)
+  // -------------------------------------------------------------------------
+
+  const authInfo = {
+    loaded: false,
+    loading: false,
+    enabled: false,
+    authenticated: true,
+    source: 'none',
+    notice: '',
+    noticeKind: '',
+  };
+
+  async function loadAuthInfo() {
+    try {
+      const res = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (res.ok) {
+        const j = await res.json();
+        authInfo.enabled = !!(j && j.enabled);
+        authInfo.authenticated = !(j && j.enabled) || !!(j && j.authenticated);
+        authInfo.source = (j && j.source) || 'none';
+      }
+    } catch (err) {
+      /* older server without auth endpoints */
+    }
+    authInfo.loaded = true;
+  }
+
+  function showAuthGate() {
+    document.body.classList.add('auth-locked');
+    let gate = document.getElementById('authGate');
+    if (!gate) {
+      gate = document.createElement('div');
+      gate.id = 'authGate';
+      gate.className = 'auth-gate';
+      document.body.appendChild(gate);
+    }
+    gate.hidden = false;
+    gate.innerHTML =
+      `<form class="auth-card" id="authForm" autocomplete="on">` +
+      `<div class="auth-logo">${logoSvg(46)}</div>` +
+      `<h1 class="auth-title">Kelivo</h1>` +
+      `<p class="auth-sub">请输入访问密码</p>` +
+      `<input class="auth-input" id="authPassword" type="password" name="password" placeholder="访问密码" autocomplete="current-password" aria-label="访问密码" />` +
+      `<div class="auth-error" id="authError" role="alert"></div>` +
+      `<button class="auth-submit" id="authSubmit" type="submit">解锁</button>` +
+      `</form>`;
+    const form = gate.querySelector('#authForm');
+    const input = gate.querySelector('#authPassword');
+    const err = gate.querySelector('#authError');
+    const btn = gate.querySelector('#authSubmit');
+    setTimeout(() => {
+      try {
+        input.focus();
+      } catch (e) {
+        /* ignore */
+      }
+    }, 40);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const pw = input.value;
+      if (!pw) {
+        err.textContent = '请输入密码';
+        input.focus();
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = '验证中…';
+      err.textContent = '';
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pw }),
+        });
+        let j = null;
+        try {
+          j = await res.json();
+        } catch (e2) {
+          j = null;
+        }
+        if (res.ok && j && j.ok) {
+          document.body.classList.remove('auth-locked');
+          gate.hidden = true;
+          gate.innerHTML = '';
+          authInfo.loaded = false;
+          init();
+          return;
+        }
+        err.textContent = (j && j.error) || '密码不正确';
+        input.select();
+      } catch (e3) {
+        err.textContent = '无法连接服务器，请稍后再试';
+      }
+      btn.disabled = false;
+      btn.textContent = '解锁';
+    });
+  }
+
+  function authSettingsHtml() {
+    const head = `<h3>访问密码</h3>` + `<p class="sec-desc">开启后，打开本 WebUI 需要先输入访问密码；一台设备输入一次后会永久保持登录，无需重复输入。</p>`;
+    if (!authInfo.loaded) {
+      return head + `<div class="empty-card"><strong>读取中…</strong>正在获取当前登录保护状态。</div>`;
+    }
+    const notice = authInfo.notice
+      ? `<div class="auth-notice${authInfo.noticeKind === 'error' ? ' error' : ''}">${icon(authInfo.noticeKind === 'error' ? 'alert-circle' : 'check', 15)}<span>${esc(authInfo.notice)}</span></div>`
+      : '';
+    if (authInfo.source === 'env') {
+      return (
+        head +
+        notice +
+        `<div class="auth-status-card is-on">` +
+        `<div class="auth-status-ico">${icon('lock', 20)}</div>` +
+        `<div><div class="auth-status-title">登录保护已开启</div><div class="auth-status-desc">密码由服务器环境变量 <code>KELIVO_PASSWORD</code> 管理，无法在网页中修改。</div></div>` +
+        `</div>` +
+        `<div class="auth-actions"><button class="btn-ghost" type="button" data-action="auth-logout">退出当前设备</button></div>`
+      );
+    }
+    if (state.cloud) {
+      return (
+        head +
+        `<div class="empty-card"><strong>云端版请在部署平台配置</strong>设置环境变量 <code>KELIVO_PASSWORD</code> 后重新部署；设置后访问会要求输入该密码。</div>`
+      );
+    }
+    if (authInfo.enabled) {
+      return (
+        head +
+        notice +
+        `<div class="auth-status-card is-on">` +
+        `<div class="auth-status-ico">${icon('lock', 20)}</div>` +
+        `<div><div class="auth-status-title">登录保护已开启</div><div class="auth-status-desc">已登录设备无需重复输入密码。修改密码后，其他设备需要重新登录。</div></div>` +
+        `</div>` +
+        `<div class="auth-form">` +
+        `<div class="form-field"><label for="authNewPw">新密码</label><input id="authNewPw" class="form-input" type="password" placeholder="至少 4 个字符" autocomplete="new-password" /></div>` +
+        `<div class="form-field"><label for="authNewPw2">确认新密码</label><input id="authNewPw2" class="form-input" type="password" placeholder="再次输入新密码" autocomplete="new-password" /></div>` +
+        `<div class="auth-actions"><button class="btn-primary" type="button" data-action="auth-save-pw">更新密码</button><button class="btn-ghost" type="button" data-action="auth-disable-pw">关闭登录保护</button><button class="btn-ghost" type="button" data-action="auth-logout">退出当前设备</button></div>` +
+        `</div>`
+      );
+    }
+    return (
+      head +
+      notice +
+      `<div class="auth-status-card">` +
+      `<div class="auth-status-ico">${icon('lock', 20)}</div>` +
+      `<div><div class="auth-status-title">登录保护未开启</div><div class="auth-status-desc">设置密码后，所有设备访问本 WebUI 都需要先输入密码。</div></div>` +
+      `</div>` +
+      `<div class="auth-form">` +
+      `<div class="form-field"><label for="authNewPw">访问密码</label><input id="authNewPw" class="form-input" type="password" placeholder="至少 4 个字符" autocomplete="new-password" /></div>` +
+      `<div class="form-field"><label for="authNewPw2">确认密码</label><input id="authNewPw2" class="form-input" type="password" placeholder="再次输入密码" autocomplete="new-password" /></div>` +
+      `<div class="auth-actions"><button class="btn-primary" type="button" data-action="auth-save-pw">开启登录保护</button></div>` +
+      `</div>`
+    );
+  }
+
+  function rerenderAuthPanel() {
+    const s = state.ui.settings;
+    if (!s || s.section !== 'auth') return;
+    if (isMobileSettings()) updateMobileSettings(s);
+    else updateDesktopSettings(s);
+  }
+
+  async function ensureAuthPanelLoaded() {
+    if (authInfo.loaded || authInfo.loading) return;
+    authInfo.loading = true;
+    await loadAuthInfo();
+    authInfo.loading = false;
+    rerenderAuthPanel();
+  }
+
+  function setAuthNotice(text, isError) {
+    authInfo.notice = text;
+    authInfo.noticeKind = isError ? 'error' : '';
+    rerenderAuthPanel();
+  }
+
+  async function authSavePassword() {
+    const p1 = (document.getElementById('authNewPw') || {}).value || '';
+    const p2 = (document.getElementById('authNewPw2') || {}).value || '';
+    if (p1.length < 4) return setAuthNotice('密码至少需要 4 个字符', true);
+    if (p1 !== p2) return setAuthNotice('两次输入的密码不一致', true);
+    try {
+      const res = await fetch('/api/auth/set-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword: p1 }),
+      });
+      let j = null;
+      try {
+        j = await res.json();
+      } catch (e) {
+        j = null;
+      }
+      if (!res.ok || !j || !j.ok) return setAuthNotice((j && j.error) || '保存失败', true);
+      await loadAuthInfo();
+      authInfo.notice = j.enabled
+        ? '访问密码已保存。下次在新设备或浏览器上打开时需要输入密码。'
+        : '登录保护已关闭。';
+      authInfo.noticeKind = '';
+      rerenderAuthPanel();
+    } catch (e) {
+      setAuthNotice('保存失败：无法连接服务器', true);
+    }
+  }
+
+  function authDisablePassword() {
+    confirmDialog({
+      title: '关闭登录保护',
+      message: '关闭后，任何能打开这个地址的人都可以直接使用，无需输入密码。',
+      confirmText: '关闭',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          const res = await fetch('/api/auth/set-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ newPassword: '' }),
+          });
+          let j = null;
+          try {
+            j = await res.json();
+          } catch (e) {
+            j = null;
+          }
+          if (!res.ok || !j || !j.ok) return setAuthNotice((j && j.error) || '关闭失败', true);
+          await loadAuthInfo();
+          authInfo.notice = '登录保护已关闭。';
+          authInfo.noticeKind = '';
+          rerenderAuthPanel();
+        } catch (e) {
+          setAuthNotice('关闭失败：无法连接服务器', true);
+        }
+      },
+    });
+  }
+
+  async function authLogout() {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+    } catch (e) {
+      /* ignore */
+    }
+    location.reload();
+  }
+
+  // -------------------------------------------------------------------------
   // Boot
   // -------------------------------------------------------------------------
 
@@ -9880,6 +10143,20 @@ When the user says an entry is wrong, use memory_edit to fix it or memory_delete
       }
     } catch (err) {
       /* health is optional (older servers) */
+    }
+    // Access password: when enabled and this device has no long-lived cookie
+    // yet, show the login screen before loading any personal data.
+    try {
+      const ares = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (ares.ok) {
+        const auth = await ares.json();
+        if (auth && auth.enabled && !auth.authenticated) {
+          showAuthGate();
+          return;
+        }
+      }
+    } catch (err) {
+      /* older server without auth endpoints */
     }
     try {
       const res = await fetch('/api/store');
